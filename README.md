@@ -72,5 +72,50 @@ uvicorn main:app --app-dir backend --reload --port 8000
 
 Interactive OpenAPI docs: `http://localhost:8000/docs`
 
-Built through manual coding with AI assistance, focusing on understanding core concepts, designing scalable architecture, writing maintainable code, and validating functionality through automated testing
+### 2. Frontend (React + TypeScript + Tailwind CSS)
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Dashboard: `http://localhost:5173`
+
+Demo RBAC accounts (seeded automatically when `SEED_DEMO_DATA=true`):
+- **Admin:** `admin@pulseops.dev` / `PulseOps!Admin2026`
+- **SOC Analyst:** `analyst@pulseops.dev` / `PulseOps!Analyst2026`
+
+### 3. Full Production Stack (Docker Compose)
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+Runs **PostgreSQL 16**, **Redis 7**, **FastAPI Backend** (`:8000`), and **React/Nginx Frontend** (`:3000`).
+
+---
+
+## Running Tests & Build Checks
+
+```bash
+# Backend unit & integration tests
+pytest -v
+
+# Frontend TypeScript check & production build
+cd frontend && npm run build
+```
+
+---
+
+## Security Notes
+
+See [docs/SECURITY.md](docs/SECURITY.md) for threat model details, SSRF controls, encryption-at-rest key management, prompt-injection mitigations, and human-in-the-loop agent governance.
+
+---
+
+### Development Approach
+
+Built through manual coding with AI assistance, focusing on understanding core concepts, designing scalable architecture, writing maintainable code, and validating functionality through automated testing.
 
