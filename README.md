@@ -1,56 +1,76 @@
-# PulseOps AI 🚀
+# PulseOps AI
 
-### Intelligent API Monitoring & Incident Intelligence Platform
+**AI-Powered API Security, Observability & Autonomous Threat Intelligence Platform**
 
-PulseOps AI is an advanced API monitoring and incident intelligence platform designed to help developers and engineering teams monitor API availability, analyze service performance, detect failures, and investigate incidents.
+> **Monitor · Protect · Detect · Investigate · Respond**  
+> Built for **Day 04 — 30 Days, 30 GitHub Repositories Challenge**
 
-The platform continuously monitors registered API endpoints, measures response times, tracks uptime, identifies HTTP errors, and generates incidents when services experience unexpected failures.
+PulseOps AI combines real-time API availability monitoring, hybrid ML + behavioral bot identification, OWASP API security threat detection, encrypted database protection with tamper-evident SHA-256 audit chaining, predictive latency drift forecasting, and a 6-agent AI incident investigation pipeline governed by a human-in-the-loop mitigation policy gate.
 
-By combining real-time monitoring, observability principles, automated incident management, and AI-powered analysis, PulseOps AI aims to make application reliability easier to understand and manage.
+---
 
-### 🎯 Project Objectives
+## Core Capabilities
 
-- Monitor multiple API endpoints automatically.
-- Track API uptime, availability, and response latency.
-- Detect HTTP errors, connection failures, and timeouts.
-- Maintain historical performance metrics.
-- Automatically generate and manage incidents.
-- Provide actionable AI-assisted incident insights.
-- Visualize service health through an interactive dashboard.
-- Improve system reliability through observability practices.
+| Module | What It Implements |
+|---|---|
+| **Intelligent API Monitoring** | Async `httpx` health probes, TLS verification enforced, SSRF protection (blocks loopback/private/metadata IPs), bounded retries with exponential backoff, circuit breaker (`closed` → `open` → `half_open`), SLI/SLO uptime, P50/P95/P99 latency. |
+| **Bot Intelligence Classifier** | Hybrid heuristic + Scikit-learn `IsolationForest` classifier distinguishing `legitimate_human`, `legitimate_automation` (Googlebot, Prometheus, webhooks, verified API keys), `suspicious_bot`, and `malicious_bot` (credential stuffing, aggressive scraping, scanners). |
+| **Cybersecurity Threat Engine** | Evidence-backed rule engine (`THR-SQLI-001` to `THR-DDOS-102`) with CWE & OWASP API Top 10 mappings, double-URL decoding, brute-force and surge detection, and multi-signal threat scoring. |
+| **Database Security & Audit Chain** | SQLAlchemy 2.0 parameterized ORM (PostgreSQL primary + SQLite WAL fallback), Fernet (`AES-128-CBC + HMAC-SHA256`) encryption at rest for API credentials, bcrypt password hashing, JWT + SHA-256-hashed API key RBAC (`viewer`/`analyst`/`admin`), DB anomaly scoring (mass export, privilege escalation, off-hours spikes), and a verifiable **SHA-256 tamper-evident audit hash chain**. |
+| **6-Agent AI Investigation** | Specialized pipeline: Threat Detection Agent → Bot Intelligence Agent → API Reliability Agent → Database Security Agent → Root Cause Synthesis Agent (optional Gemini REST API with `x-goog-api-key` header, nonce-delimited prompt-injection defense, secret redaction & Pydantic validation; deterministic evidence-backed fallback when unset) → Incident Response Policy Agent. |
+| **Controlled Mitigation Policy Gate** | AI agents **never** execute destructive actions autonomously. Proposed mitigations (`rate_limit_ip`, `block_ip`, `quarantine_token`, `enable_circuit_breaker`, `alert_oncall`) enter `pending_approval`, require analyst/admin review, record full audit links, and support rollback. |
+| **Predictive Intelligence** | Least-squares latency slope forecasting, z-score anomaly detection, and SLA breach prediction. |
+| **SOC & Reliability Dashboard** | React 19, TypeScript, Tailwind CSS v4, Recharts, and Lucide Icons workbench with live telemetry charts, interactive attack/bot simulator, live payload classifier sandbox, incident timelines, agent traces, approval queue, and audit chain verifier. |
 
-### 🛠️ Technology Stack
+---
 
-- **Frontend:** React, TypeScript, Tailwind CSS
-- **Backend:** Python, FastAPI
-- **Database:** PostgreSQL
-- **Caching & Background Jobs:** Redis
-- **Testing:** Pytest
-- **DevOps:** Docker, GitHub Actions
-- **AI Integration:** LLM-based incident analysis
+## Project Structure
 
-### 🌟 Key Engineering Concepts
+```
+PulseOps-AI/
+├── backend/
+│   ├── main.py                         # FastAPI app, security headers, rate limiter, lifespan scheduler
+│   ├── app/
+│   │   ├── api/                        # routes.py, schemas.py, deps.py (JWT/API-key RBAC)
+│   │   ├── core/                       # config.py, security.py (bcrypt/JWT/Fernet/hash), cache.py (Redis/mem), logging.py
+│   │   ├── db/                         # database.py, models.py, repository.py (audit chain)
+│   │   ├── services/
+│   │   │   ├── monitoring_engine.py    # SSRF-guarded probes, retries, circuit breaker, percentiles
+│   │   │   ├── threat_detector.py      # OWASP API security rules & evidence scoring
+│   │   │   ├── bot_detector.py         # Hybrid ML (IsolationForest) + behavioral classifier
+│   │   │   ├── db_security_monitor.py  # DB anomaly detection & security posture
+│   │   │   ├── predictive_engine.py    # Latency drift slope & z-score forecasting
+│   │   │   ├── incident_manager.py     # Deduplication, lifecycle, MTTD/MTTR KPIs
+│   │   │   ├── agentic_orchestrator.py # 6-agent investigation pipeline + Gemini defense
+│   │   │   ├── policy_engine.py        # Human-in-the-loop approval & rollback gate
+│   │   │   └── simulator.py            # Demo seeding & live attack/bot scenarios
+│   │   └── workers/scheduler.py        # Fault-isolated background monitoring loop
+│   └── tests/                          # Pytest unit & end-to-end integration tests
+├── frontend/                           # React 19 + TypeScript + Tailwind CSS v4 + Recharts
+├── docker/nginx.conf
+├── docs/                               # ARCHITECTURE.md, SECURITY.md
+├── Dockerfile.backend
+├── Dockerfile.frontend
+├── docker-compose.yml                  # PostgreSQL 16 + Redis 7 + Backend + Frontend
+├── .github/workflows/ci.yml            # Pytest + Frontend typecheck & build
+├── requirements.txt
+└── .env.example
+```
 
-- Client-Server Architecture
-- REST API Design
-- HTTP/HTTPS Communication
-- API Health Monitoring
-- Asynchronous Programming
-- Background Job Processing
-- Observability: Metrics, Logs, and Traces
-- Incident Management
-- Root Cause Analysis
-- Fault Tolerance
-- Automated Testing
-- CI/CD
+---
 
-### 📌 Project Status
+## Quick Start (Local, Zero-Infra)
 
-Under active development.
+### 1. Backend (FastAPI + SQLite WAL + in-memory cache fallback)
 
-This project is being developed as part of the **30 Days – 30 GitHub Repositories Challenge**, with a focus on practical software engineering, real-world problem solving, and industry-relevant development practices.
+```bash
+python3 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn main:app --app-dir backend --reload --port 8000
+```
 
-### 👨‍💻 Development Approach
+Interactive OpenAPI docs: `http://localhost:8000/docs`
 
 Built through manual coding with AI assistance, focusing on understanding core concepts, designing scalable architecture, writing maintainable code, and validating functionality through automated testing
 

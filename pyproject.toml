@@ -1,0 +1,11 @@
+[project]
+name = "pulseops-ai"
+version = "1.0.0"
+description = "AI-Powered API Security, Observability & Autonomous Threat Intelligence Platform"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = [".", "backend"]
+asyncio_mode = "auto"
+filterwarnings = ["ignore::DeprecationWarning"]
