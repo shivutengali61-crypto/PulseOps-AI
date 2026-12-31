@@ -52,4 +52,5 @@ This project is being developed as part of the **30 Days – 30 GitHub Repositor
 
 ### 👨‍💻 Development Approach
 
-Built through manual coding with AI assistance, focusing on understanding core concepts, designing scalable architecture, writing maintainable code, and validating functionality through automated testing.
+Built through manual coding with AI assistance, focusing on understanding core concepts, designing scalable architecture, writing maintainable code, and validating functionality through automated testing
+
