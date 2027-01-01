@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.security import decode_access_token, hash_api_key
 from app.db.database import get_db
-from app.db.models import ApiKey, User
+from app.db.models import ApiKey, User, UserSession
 
 
 @dataclass
@@ -21,6 +21,7 @@ class Principal:
     email: str
     role: str
     auth_type: str  # jwt | api_key
+    jti: str | None = None
 
 
 def get_current_principal(
@@ -40,7 +41,15 @@ def get_current_principal(
         user = db.get(User, payload["sub"])
         if not user or not user.is_active:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not active")
-        return Principal(id=user.id, email=user.email, role=user.role, auth_type="jwt")
+        jti = payload.get("jti")
+        if jti:
+            sess = db.execute(select(UserSession).where(UserSession.jti == jti)).scalar_one_or_none()
+            if sess and sess.is_revoked:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has been revoked")
+            if sess:
+                sess.last_seen_at = datetime.now(timezone.utc)
+                db.commit()
+        return Principal(id=user.id, email=user.email, role=user.role, auth_type="jwt", jti=jti)
 
     if x_api_key:
         digest = hash_api_key(x_api_key.strip())

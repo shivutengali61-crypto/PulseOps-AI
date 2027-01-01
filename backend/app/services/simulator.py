@@ -10,8 +10,12 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.events import event_bus
 from app.core.security import encrypt_secret, hash_password
 from app.db.models import (
+    AlertChannel,
+    AlertDelivery,
+    AlertRule,
     ApiEndpoint,
     DatabaseSecurityEvent,
     MetricSample,
@@ -20,11 +24,128 @@ from app.db.models import (
     User,
 )
 from app.db.repository import append_audit_log, count_rows
+from app.services.alerting_engine import mask_alert_target
 from app.services.bot_detector import bot_classifier
 from app.services.db_security_monitor import evaluate_db_activity
 from app.services.incident_manager import create_or_deduplicate_incident
 from app.services.policy_engine import propose_mitigation
 from app.services.threat_detector import inspect_request_for_threats
+
+
+def seed_alerting_defaults(db: Session) -> None:
+    """Ensure realistic notification channels, rules, and delivery history exist once."""
+    if count_rows(db, AlertChannel) > 0:
+        return
+    slack_target = "https://hooks.slack.com/services/DEMO/PULSEOPS/SECOPS"
+    discord_target = "https://discord.com/api/webhooks/DEMO/PULSEOPS"
+    email_target = "oncall-secops@pulseops.dev"
+
+    slack_ch = AlertChannel(
+        name="#secops-alerts (Slack)",
+        channel_type="slack",
+        encrypted_target=encrypt_secret(slack_target),
+        target_preview=mask_alert_target("slack", slack_target),
+        min_severity="high",
+        is_enabled=True,
+        created_by="system:bootstrap",
+    )
+    discord_ch = AlertChannel(
+        name="SRE War Room (Discord)",
+        channel_type="discord",
+        encrypted_target=encrypt_secret(discord_target),
+        target_preview=mask_alert_target("discord", discord_target),
+        min_severity="critical",
+        is_enabled=True,
+        created_by="system:bootstrap",
+    )
+    email_ch = AlertChannel(
+        name="On-Call Paging Email",
+        channel_type="email_log",
+        encrypted_target=encrypt_secret(email_target),
+        target_preview=mask_alert_target("email_log", email_target),
+        min_severity="medium",
+        is_enabled=True,
+        created_by="system:bootstrap",
+    )
+    db.add_all([slack_ch, discord_ch, email_ch])
+    db.flush()
+
+    r1 = AlertRule(
+        name="API Outage & 5xx Escalation",
+        event_type="endpoint_down",
+        min_severity="high",
+        cooldown_seconds=300,
+        escalate_after_minutes=10,
+        channel_ids=[slack_ch.id, discord_ch.id, email_ch.id],
+        is_enabled=True,
+    )
+    r2 = AlertRule(
+        name="Credential Stuffing & Malicious Bot Surge",
+        event_type="bot_attack",
+        min_severity="high",
+        cooldown_seconds=180,
+        escalate_after_minutes=15,
+        channel_ids=[slack_ch.id],
+        is_enabled=True,
+    )
+    r3 = AlertRule(
+        name="Critical OWASP Exploit & DB Exfiltration",
+        event_type="threat_alert",
+        min_severity="critical",
+        cooldown_seconds=120,
+        escalate_after_minutes=5,
+        channel_ids=[slack_ch.id, discord_ch.id],
+        is_enabled=True,
+    )
+    db.add_all([r1, r2, r3])
+    db.flush()
+
+    now = datetime.now(timezone.utc)
+    db.add_all([
+        AlertDelivery(
+            rule_id=r1.id,
+            channel_id=slack_ch.id,
+            channel_name=slack_ch.name,
+            channel_type="slack",
+            dedup_key="endpoint_down:payments",
+            severity="critical",
+            title="Payments Gateway outage (HTTP 503 + Circuit Breaker OPEN)",
+            message="4 consecutive 503 responses on /v2/charge.",
+            status="simulated",
+            http_status=200,
+            escalation_level=1,
+            created_at=now - timedelta(minutes=18),
+        ),
+        AlertDelivery(
+            rule_id=r1.id,
+            channel_id=slack_ch.id,
+            channel_name=slack_ch.name,
+            channel_type="slack",
+            dedup_key="endpoint_down:payments",
+            severity="critical",
+            title="Payments Gateway outage (HTTP 503 + Circuit Breaker OPEN)",
+            message="Duplicate alert inside 300s cooldown window.",
+            status="suppressed",
+            error_message="Deduplicated inside 300s cooldown window",
+            escalation_level=1,
+            created_at=now - timedelta(minutes=15),
+        ),
+        AlertDelivery(
+            rule_id=r2.id,
+            channel_id=slack_ch.id,
+            channel_name=slack_ch.name,
+            channel_type="slack",
+            dedup_key="bot_attack:91.240.118.77",
+            severity="high",
+            title="Credential-stuffing bot surge targeting /v1/auth/token",
+            message="210 rpm from 91.240.118.77 with 88% 401 failures.",
+            status="simulated",
+            http_status=200,
+            escalation_level=2,
+            created_at=now - timedelta(minutes=8),
+        ),
+    ])
+    db.commit()
 
 
 def seed_initial_data(db: Session) -> dict[str, Any]:
@@ -54,6 +175,8 @@ def seed_initial_data(db: Session) -> dict[str, Any]:
         )
         db.commit()
         created_summary["users"] = 2
+
+    seed_alerting_defaults(db)
 
     if count_rows(db, ApiEndpoint) > 0:
         return {"seeded": False, "reason": "Database already contains endpoints"}
@@ -343,6 +466,22 @@ def _record_telemetry_event(
 
     db.commit()
     db.refresh(ev)
+    event_bus.publish(
+        "traffic",
+        {
+            "id": ev.id,
+            "request_id": ev.request_id,
+            "path": ev.path,
+            "method": ev.method,
+            "status_code": ev.status_code,
+            "source_ip": ev.source_ip,
+            "bot_class": ev.bot_class,
+            "bot_risk_score": ev.bot_risk_score,
+            "threat_score": ev.threat_score,
+            "threat_labels": ev.threat_labels or [],
+            "recorded_at": ev.recorded_at.isoformat(),
+        },
+    )
     return {"event": ev, "threat": threat, "bot": bot, "alerts": created_alerts}
 
 

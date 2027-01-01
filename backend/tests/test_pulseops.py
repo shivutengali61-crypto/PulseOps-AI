@@ -215,3 +215,138 @@ def test_auth_rbac_endpoints_agents_and_policy_flow(client):
     # Audit hash chain remains completely valid after all operations
     verify = client.get("/api/v1/security/audit/verify").json()
     assert verify["valid"] is True
+
+
+def test_totp_mfa_and_session_revocation(client):
+    from app.core.security import compute_totp_code
+
+    # Login first as seeded admin
+    login = client.post("/api/v1/auth/login", json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026"})
+    assert login.status_code == 200
+    token = login.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Setup & enable TOTP MFA
+    setup = client.post("/api/v1/auth/mfa/setup", headers=headers)
+    assert setup.status_code == 200
+    secret = setup.json()["secret"]
+    assert "otpauth://totp/" in setup.json()["otpauth_uri"]
+
+    bad_enable = client.post("/api/v1/auth/mfa/enable", json={"code": "000000"}, headers=headers)
+    assert bad_enable.status_code == 400
+
+    valid_code = compute_totp_code(secret)
+    enabled = client.post("/api/v1/auth/mfa/enable", json={"code": valid_code}, headers=headers)
+    assert enabled.status_code == 200
+    backup_codes = enabled.json()["backup_codes"]
+    assert len(backup_codes) == 6
+
+    # Login without MFA code must be rejected with MFA_REQUIRED
+    no_mfa = client.post("/api/v1/auth/login", json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026"})
+    assert no_mfa.status_code == 403
+    assert "MFA_REQUIRED" in no_mfa.json()["detail"]
+
+    # Login with one-time backup recovery code succeeds and consumes it
+    ok_backup = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026", "mfa_code": backup_codes[0]},
+    )
+    assert ok_backup.status_code == 200
+    backup_token = ok_backup.json()["access_token"]
+
+    reuse_backup = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026", "mfa_code": backup_codes[0]},
+    )
+    assert reuse_backup.status_code == 401
+
+    # Active sessions listing & immediate revocation
+    sessions = client.get("/api/v1/auth/sessions", headers={"Authorization": f"Bearer {backup_token}"})
+    assert sessions.status_code == 200
+    current = next(s for s in sessions.json() if s["is_current"])
+    rev = client.delete(f"/api/v1/auth/sessions/{current['id']}", headers={"Authorization": f"Bearer {backup_token}"})
+    assert rev.status_code == 200
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {backup_token}"}).status_code == 401
+
+    # Disable MFA cleanly
+    assert client.post("/api/v1/auth/mfa/disable", json={"code": compute_totp_code(secret)}, headers=headers).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_alerting_dedup_ssrf_and_sse_bus(client):
+    import asyncio
+    from app.core.events import EventBus, format_sse
+    from app.services.alerting_engine import dispatch_alert
+
+    # SSE EventBus publish/receive
+    bus = EventBus()
+    sub = bus.subscribe()
+    _, q = sub
+    bus.publish("traffic", {"path": "/v1/orders"})
+    item = await asyncio.wait_for(q.get(), timeout=1.0)
+    assert item["type"] == "traffic"
+    assert "event: traffic" in format_sse("traffic", item)
+    bus.unsubscribe(sub)
+
+    # Admin auth for creating alert channel
+    token = client.post("/api/v1/auth/login", json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026"}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # SSRF rejected on alert webhooks
+    bad_ch = client.post(
+        "/api/v1/alerts/channels",
+        json={"name": "Bad Hook", "channel_type": "webhook", "target": "http://127.0.0.1:9999/hook", "min_severity": "high"},
+        headers=headers,
+    )
+    assert bad_ch.status_code == 400
+
+    # Test seeded channel dispatch
+    channels = client.get("/api/v1/alerts/channels").json()
+    assert len(channels) >= 3
+    test_res = client.post(f"/api/v1/alerts/channels/{channels[0]['id']}/test")
+    assert test_res.status_code == 200
+    assert test_res.json()["status"] in {"sent", "simulated"}
+
+    # Deduplication suppression within cooldown window
+    with SessionLocal() as db:
+        first = await dispatch_alert(
+            db,
+            event_type="endpoint_down",
+            severity="critical",
+            title="Test Outage",
+            message="503 burst",
+            dedup_key="dedup-test-key",
+        )
+        assert len(first) >= 1
+        assert all(d.status in {"sent", "simulated"} for d in first)
+
+        second = await dispatch_alert(
+            db,
+            event_type="endpoint_down",
+            severity="critical",
+            title="Test Outage Repeat",
+            message="503 burst again",
+            dedup_key="dedup-test-key",
+        )
+        assert len(second) >= 1
+        assert all(d.status == "suppressed" for d in second)
+
+
+def test_reliability_reports_and_exports(client):
+    rep = client.get("/api/v1/reports/reliability?days=30")
+    assert rep.status_code == 200
+    body = rep.json()
+    assert body["window_days"] == 30
+    assert len(body["sla_summary"]) >= 6
+    assert len(body["heatmaps"][0]["days"]) == 30
+    assert len(body["reliability_trend"]) == 6
+
+    csv_resp = client.get("/api/v1/reports/reliability/export.csv?days=30")
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers["content-type"]
+    assert "SLO Target (%)" in csv_resp.text
+
+    html_resp = client.get("/api/v1/reports/reliability/export.html?days=30")
+    assert html_resp.status_code == 200
+    assert "PulseOps AI — Executive Reliability" in html_resp.text
+

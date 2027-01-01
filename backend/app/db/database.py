@@ -48,8 +48,20 @@ def configure_database(database_url: str) -> None:
 
 
 def init_db() -> None:
+    from sqlalchemy import inspect
     from app.db import models  # noqa: F401
     Base.metadata.create_all(bind=engine)
+
+    # Lightweight additive migration for pre-existing local databases
+    insp = inspect(engine)
+    if insp.has_table("users"):
+        existing_cols = {c["name"] for c in insp.get_columns("users")}
+        with engine.begin() as conn:
+            if "encrypted_totp_secret" not in existing_cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN encrypted_totp_secret TEXT NOT NULL DEFAULT ''"))
+            if "backup_code_hashes" not in existing_cols:
+                col_type = "JSON" if engine.dialect.name != "sqlite" else "TEXT"
+                conn.execute(text(f"ALTER TABLE users ADD COLUMN backup_code_hashes {col_type} NOT NULL DEFAULT '[]'"))
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -18,6 +18,7 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=1, max_length=128)
+    mfa_code: str | None = Field(default=None, max_length=16)
 
 
 class UserOut(BaseModel):
@@ -163,3 +164,33 @@ class MitigationProposeRequest(BaseModel):
 class MitigationDecisionRequest(BaseModel):
     decision: Literal["approve", "reject", "rollback"]
     note: str = Field(default="", max_length=600)
+
+
+# --- MFA & Identity ---
+class MfaVerifyRequest(BaseModel):
+    code: str = Field(..., min_length=6, max_length=16)
+
+
+# --- Alerting & Notifications ---
+class AlertChannelCreateRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    channel_type: Literal["slack", "discord", "webhook", "email_log"] = "webhook"
+    target: str = Field(..., min_length=3, max_length=512)
+    min_severity: Literal["low", "medium", "high", "critical"] = "high"
+
+
+class AlertRuleCreateRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=160)
+    event_type: Literal["incident_created", "endpoint_down", "threat_alert", "bot_attack", "db_anomaly"] = "incident_created"
+    min_severity: Literal["low", "medium", "high", "critical"] = "high"
+    cooldown_seconds: int = Field(default=300, ge=15, le=86400)
+    escalate_after_minutes: int = Field(default=15, ge=1, le=240)
+    channel_ids: list[str] = Field(default_factory=list)
+
+
+class AlertRuleUpdateRequest(BaseModel):
+    is_enabled: bool | None = None
+    cooldown_seconds: int | None = Field(default=None, ge=15, le=86400)
+    escalate_after_minutes: int | None = Field(default=None, ge=1, le=240)
+    min_severity: Literal["low", "medium", "high", "critical"] | None = None
+

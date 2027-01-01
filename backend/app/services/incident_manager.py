@@ -79,6 +79,18 @@ def create_or_deduplicate_incident(
     )
     db.commit()
     db.refresh(inc)
+    from app.core.events import event_bus
+    event_bus.publish(
+        "incident",
+        {
+            "id": inc.id,
+            "title": inc.title,
+            "severity": inc.severity,
+            "category": inc.category,
+            "status": inc.status,
+            "occurrence_count": inc.occurrence_count,
+        },
+    )
     return inc, True
 
 

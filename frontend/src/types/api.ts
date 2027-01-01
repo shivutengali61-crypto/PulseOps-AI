@@ -226,3 +226,126 @@ export interface DbPosture {
   audit_chain: { valid: boolean; checked_entries: number; head_hash?: string; broken_at_seq: number | null; reason: string };
   retention_days: number;
 }
+
+export interface LiveStreamEvent {
+  type: string;
+  timestamp: string;
+  data: Record<string, unknown>;
+}
+
+export interface UserSessionItem {
+  id: string;
+  device_label: string;
+  ip_address: string;
+  user_agent: string;
+  is_current: boolean;
+  is_revoked: boolean;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+}
+
+export interface ApiKeyItem {
+  id: string;
+  name: string;
+  key_prefix: string;
+  role: string;
+  is_revoked: boolean;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface OAuthProviderItem {
+  provider: string;
+  label: string;
+  protocol: string;
+  configured: boolean;
+}
+
+export interface AlertChannelItem {
+  id: string;
+  name: string;
+  channel_type: 'slack' | 'discord' | 'webhook' | 'email_log' | string;
+  target_preview: string;
+  min_severity: string;
+  is_enabled: boolean;
+  created_by: string;
+  created_at: string;
+}
+
+export interface AlertRuleItem {
+  id: string;
+  name: string;
+  event_type: string;
+  min_severity: string;
+  cooldown_seconds: number;
+  escalate_after_minutes: number;
+  channel_ids: string[];
+  is_enabled: boolean;
+  last_triggered_at: string | null;
+}
+
+export interface AlertDeliveryItem {
+  id: string;
+  channel_name: string;
+  channel_type: string;
+  dedup_key: string;
+  severity: string;
+  title: string;
+  message: string;
+  status: 'sent' | 'simulated' | 'suppressed' | 'failed' | string;
+  http_status: number | null;
+  error_message: string | null;
+  escalation_level: number;
+  created_at: string;
+}
+
+export interface AlertStats {
+  total_deliveries: number;
+  last_24h: number;
+  sent: number;
+  suppressed: number;
+  failed: number;
+  escalated: number;
+}
+
+export interface ReliabilityReport {
+  generated_at: string;
+  window_days: number;
+  summary: {
+    fleet_uptime_pct: number;
+    total_services: number;
+    slo_compliant_services: number;
+    slo_breaching_services: number;
+    total_incidents: number;
+    total_threat_alerts: number;
+    avg_mttd_seconds: number;
+    avg_mttr_seconds: number;
+  };
+  sla_summary: Array<{
+    endpoint_id: string;
+    name: string;
+    service_group: string;
+    status: string;
+    slo_target_pct: number;
+    actual_uptime_pct: number;
+    compliant: boolean;
+    error_budget_used_pct: number;
+    error_budget_remaining_pct: number;
+    avg_latency_ms: number;
+    incident_count: number;
+  }>;
+  heatmaps: Array<{
+    endpoint_id: string;
+    name: string;
+    service_group: string;
+    uptime_pct: number;
+    days: Array<{ date: string; uptime_pct: number; state: 'operational' | 'degraded' | 'outage' | string; source: string }>;
+  }>;
+  reliability_trend: Array<{
+    period: string;
+    mttd_seconds: number;
+    mttr_seconds: number;
+    incidents: number;
+  }>;
+}

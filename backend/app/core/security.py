@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import secrets
+import struct
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 import bcrypt
 import jwt
@@ -31,7 +35,14 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 
-def create_access_token(subject: str, role: str, email: str, expires_minutes: int | None = None) -> str:
+def create_access_token(
+    subject: str,
+    role: str,
+    email: str,
+    expires_minutes: int | None = None,
+    jti: str | None = None,
+    mfa_verified: bool = False,
+) -> str:
     settings = get_settings()
     expire = datetime.now(timezone.utc) + timedelta(
         minutes=expires_minutes or settings.jwt_expire_minutes
@@ -42,7 +53,8 @@ def create_access_token(subject: str, role: str, email: str, expires_minutes: in
         "email": email,
         "iat": int(datetime.now(timezone.utc).timestamp()),
         "exp": int(expire.timestamp()),
-        "jti": secrets.token_hex(12),
+        "jti": jti or secrets.token_hex(12),
+        "mfa": mfa_verified,
     }
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
@@ -120,3 +132,84 @@ def mask_headers_dict(headers: dict[str, str] | None) -> dict[str, str]:
         k: ("••••••" if k.lower() in sensitive else v)
         for k, v in headers.items()
     }
+
+
+def generate_totp_secret() -> str:
+    """Generate a 160-bit Base32 RFC 6238 TOTP secret."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def build_totp_uri(secret: str, email: str, issuer: str = "PulseOps AI") -> str:
+    label = quote(f"{issuer}:{email}")
+    return f"otpauth://totp/{label}?secret={secret}&issuer={quote(issuer)}&algorithm=SHA1&digits=6&period=30"
+
+
+def compute_totp_code(secret: str, for_time: int | None = None, period: int = 30, digits: int = 6) -> str:
+    padded = secret.strip().upper().replace(" ", "")
+    padded += "=" * ((8 - len(padded) % 8) % 8)
+    key = base64.b32decode(padded, casefold=True)
+    counter = int((for_time if for_time is not None else time.time()) // period)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return str(code_int % (10 ** digits)).zfill(digits)
+
+
+def verify_totp_code(secret: str, candidate_code: str, window: int = 1) -> bool:
+    code = (candidate_code or "").strip()
+    if not (len(code) == 6 and code.isdigit()) or not secret:
+        return False
+    now = int(time.time())
+    for step in range(-window, window + 1):
+        expected = compute_totp_code(secret, for_time=now + step * 30)
+        if hmac.compare_digest(expected, code):
+            return True
+    return False
+
+
+def generate_backup_codes(count: int = 6) -> tuple[list[str], list[str]]:
+    """Return (plaintext_codes, sha256_hashes)."""
+    plain = [f"{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}" for _ in range(count)]
+    hashes = [hashlib.sha256(c.encode("utf-8")).hexdigest() for c in plain]
+    return plain, hashes
+
+
+def verify_and_consume_backup_code(candidate: str, stored_hashes: list[str]) -> tuple[bool, list[str]]:
+    norm = (candidate or "").strip().upper()
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+    for idx, h in enumerate(stored_hashes):
+        if hmac.compare_digest(h, digest):
+            remaining = [x for i, x in enumerate(stored_hashes) if i != idx]
+            return True, remaining
+    return False, stored_hashes
+
+
+def parse_device_label(user_agent: str) -> str:
+    ua = (user_agent or "").lower()
+    browser = "Browser"
+    if "edg/" in ua:
+        browser = "Edge"
+    elif "chrome/" in ua:
+        browser = "Chrome"
+    elif "firefox/" in ua:
+        browser = "Firefox"
+    elif "safari/" in ua and "chrome/" not in ua:
+        browser = "Safari"
+    elif "curl/" in ua:
+        browser = "curl CLI"
+    elif "python" in ua or "httpx" in ua:
+        browser = "Python Client"
+
+    os_name = "Unknown OS"
+    if "windows" in ua:
+        os_name = "Windows"
+    elif "mac os x" in ua or "macintosh" in ua:
+        os_name = "macOS"
+    elif "iphone" in ua or "ipad" in ua:
+        os_name = "iOS"
+    elif "android" in ua:
+        os_name = "Android"
+    elif "linux" in ua:
+        os_name = "Linux"
+    return f"{browser} · {os_name}"

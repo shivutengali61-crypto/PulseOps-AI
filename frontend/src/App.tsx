@@ -1,11 +1,15 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Bell,
   Bot,
   Database,
+  FileBarChart2,
+  KeyRound,
   LayoutDashboard,
   LogIn,
   LogOut,
+  Radio,
   Server,
   Shield,
   ShieldAlert,
@@ -14,11 +18,14 @@ import {
 } from 'lucide-react';
 import { api, getStoredToken, setStoredToken } from './lib/api';
 import { AgentsAndPolicyPage } from './pages/AgentsAndPolicyPage';
+import { AlertsPage } from './pages/AlertsPage';
 import { BotAndThreatsPage } from './pages/BotAndThreatsPage';
 import { DatabaseSecurityPage } from './pages/DatabaseSecurityPage';
 import { EndpointsPage } from './pages/EndpointsPage';
+import { IdentityPage } from './pages/IdentityPage';
 import { IncidentsPage } from './pages/IncidentsPage';
 import { OverviewPage } from './pages/OverviewPage';
+import { ReportsPage } from './pages/ReportsPage';
 import type {
   AgentRun,
   ApiEndpoint,
@@ -27,6 +34,7 @@ import type {
   DbPosture,
   DbSecurityEvent,
   Incident,
+  LiveStreamEvent,
   MitigationAction,
   ThreatAlert,
   ThreatRule,
@@ -34,15 +42,18 @@ import type {
   User,
 } from './types/api';
 
-type Tab = 'overview' | 'endpoints' | 'threats' | 'incidents' | 'agents' | 'database';
+type Tab = 'overview' | 'endpoints' | 'threats' | 'incidents' | 'alerts' | 'agents' | 'reports' | 'database' | 'identity';
 
 const NAV: Array<{ id: Tab; label: string; icon: React.ElementType }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'endpoints', label: 'API Registry', icon: Server },
   { id: 'threats', label: 'Bots & Threats', icon: Bot },
   { id: 'incidents', label: 'Incidents', icon: ShieldAlert },
+  { id: 'alerts', label: 'Alerting', icon: Bell },
   { id: 'agents', label: 'AI Agents & Policy', icon: Sparkles },
+  { id: 'reports', label: 'Reports & SLA', icon: FileBarChart2 },
   { id: 'database', label: 'DB Security', icon: Database },
+  { id: 'identity', label: 'Identity & MFA', icon: KeyRound },
 ];
 
 export default function App() {
@@ -51,7 +62,15 @@ export default function App() {
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [email, setEmail] = useState('admin@pulseops.dev');
   const [password, setPassword] = useState('PulseOps!Admin2026');
+  const [mfaCode, setMfaCode] = useState('');
+  const [mfaRequired, setMfaRequired] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+
+  const [streamEnabled, setStreamEnabled] = useState(true);
+  const [streamConnected, setStreamConnected] = useState(false);
+  const [showStreamFeed, setShowStreamFeed] = useState(false);
+  const [liveEvents, setLiveEvents] = useState<LiveStreamEvent[]>([]);
+  const eventSourceRef = useRef<EventSource | null>(null);
 
   const [health, setHealth] = useState<{ status: string; database: { dialect: string }; cache: { backend: string }; ai_provider: string } | null>(null);
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
@@ -110,17 +129,64 @@ export default function App() {
     return () => clearInterval(timer);
   }, [refreshAll]);
 
+  // Live SSE Event Stream connection
+  useEffect(() => {
+    if (!streamEnabled) {
+      eventSourceRef.current?.close();
+      eventSourceRef.current = null;
+      setStreamConnected(false);
+      return;
+    }
+    const es = new EventSource('/api/v1/stream/events');
+    eventSourceRef.current = es;
+
+    const pushEvent = (type: string) => (ev: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(ev.data) as LiveStreamEvent;
+        if (type === 'connected') {
+          setStreamConnected(true);
+          return;
+        }
+        setLiveEvents((prev) => [{ type, timestamp: parsed.timestamp || new Date().toISOString(), data: parsed.data || parsed }, ...prev].slice(0, 25));
+        if (type === 'traffic' || type === 'incident' || type === 'alert_delivery') {
+          refreshAll();
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    es.addEventListener('connected', pushEvent('connected'));
+    es.addEventListener('traffic', pushEvent('traffic'));
+    es.addEventListener('incident', pushEvent('incident'));
+    es.addEventListener('alert_delivery', pushEvent('alert_delivery'));
+    es.onopen = () => setStreamConnected(true);
+    es.onerror = () => setStreamConnected(false);
+
+    return () => {
+      es.close();
+      eventSourceRef.current = null;
+      setStreamConnected(false);
+    };
+  }, [streamEnabled, refreshAll]);
+
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setAuthError(null);
     try {
-      const res = await api.login(email, password);
+      const res = await api.login(email, password, mfaCode || undefined);
       setStoredToken(res.access_token);
       setUser(res.user);
+      setMfaCode('');
+      setMfaRequired(false);
       setShowAuthModal(false);
       refreshAll();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Sign-in failed');
+      const msg = err instanceof Error ? err.message : 'Sign-in failed';
+      if (msg.includes('MFA_REQUIRED')) {
+        setMfaRequired(true);
+      }
+      setAuthError(msg);
     }
   }
 
@@ -221,6 +287,22 @@ export default function App() {
             <span className="hidden sm:inline text-slate-500">Monitor · Protect · Detect · Investigate · Respond</span>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              id="btn-toggle-stream-feed"
+              onClick={() => setShowStreamFeed((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                streamConnected ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-50 text-slate-600 border-slate-200'
+              }`}
+            >
+              <Radio className="w-3 h-3" />
+              {streamConnected ? `SSE Live (${liveEvents.length})` : 'SSE Offline'}
+            </button>
+            <button
+              onClick={() => setStreamEnabled((v) => !v)}
+              className="hidden sm:inline-flex px-2 py-1 rounded-md border border-slate-200 text-[11px] text-slate-600 hover:bg-slate-50 cursor-pointer"
+            >
+              {streamEnabled ? 'Pause' : 'Resume'}
+            </button>
             <select
               className="md:hidden text-xs border border-slate-300 rounded px-2 py-1 bg-white"
               value={tab}
@@ -231,7 +313,7 @@ export default function App() {
               ))}
             </select>
             {user ? (
-              <span className="hidden sm:inline text-[11px] font-mono-num text-slate-600">{user.email} ({user.role})</span>
+              <span className="hidden lg:inline text-[11px] font-mono-num text-slate-600">{user.email} ({user.role})</span>
             ) : (
               <button onClick={() => setShowAuthModal(true)} className="md:hidden text-xs font-medium text-sky-700 cursor-pointer">
                 Sign in
@@ -239,6 +321,27 @@ export default function App() {
             )}
           </div>
         </header>
+
+        {showStreamFeed ? (
+          <div className="bg-slate-900 text-slate-100 border-b border-slate-800 px-4 lg:px-6 py-2.5">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-400">Live SSE Event Stream (/api/v1/stream/events)</span>
+              <button onClick={() => setShowStreamFeed(false)} className="text-slate-400 hover:text-white cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+            </div>
+            {liveEvents.length === 0 ? (
+              <div className="text-xs text-slate-400">Listening for real-time telemetry, incidents, and alert deliveries… Trigger a simulation in Bots &amp; Threats or run an alert test to see live pushes.</div>
+            ) : (
+              <div className="space-y-1 max-h-32 overflow-y-auto font-mono-num text-[11px]">
+                {liveEvents.slice(0, 8).map((ev, i) => (
+                  <div key={i} className="flex items-center gap-2 text-slate-300">
+                    <span className="px-1.5 py-0.5 rounded bg-slate-800 text-emerald-400">{ev.type}</span>
+                    <span className="truncate">{JSON.stringify(ev.data)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : null}
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
           {loadError ? (
@@ -259,11 +362,18 @@ export default function App() {
           {tab === 'incidents' && (
             <IncidentsPage incidents={incidents} onRefresh={refreshAll} onInvestigated={() => setTab('agents')} />
           )}
+          {tab === 'alerts' && (
+            <AlertsPage isAuthenticated={!!user} onRequireAuth={() => setShowAuthModal(true)} />
+          )}
           {tab === 'agents' && (
             <AgentsAndPolicyPage runs={agentRuns} mitigations={mitigations} isAuthenticated={!!user} onRequireAuth={() => setShowAuthModal(true)} onRefresh={refreshAll} />
           )}
+          {tab === 'reports' && <ReportsPage />}
           {tab === 'database' && (
             <DatabaseSecurityPage posture={dbPosture} events={dbEvents} auditLogs={auditLogs} onRefresh={refreshAll} />
+          )}
+          {tab === 'identity' && (
+            <IdentityPage user={user} onUserUpdated={setUser} onRequireAuth={() => setShowAuthModal(true)} />
           )}
         </main>
       </div>
@@ -279,7 +389,7 @@ export default function App() {
               </button>
             </div>
             <p className="text-xs text-slate-500 mb-4">
-              Privileged actions (registering endpoints, approving mitigations, revoking keys) require JWT RBAC authentication.
+              Privileged actions (endpoints, alert rules, mitigations, API keys) require JWT RBAC authentication.
             </p>
             <form onSubmit={handleLogin} className="space-y-3">
               <div>
@@ -302,6 +412,18 @@ export default function App() {
                   className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md"
                 />
               </div>
+              {mfaRequired ? (
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">TOTP MFA / Recovery Code</label>
+                  <input
+                    required
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    placeholder="123456"
+                    className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md font-mono-num"
+                  />
+                </div>
+              ) : null}
               {authError ? <div className="text-xs text-red-600">{authError}</div> : null}
               <button type="submit" className="w-full py-2 text-xs font-medium rounded-md bg-slate-900 text-white hover:bg-slate-800 cursor-pointer">
                 Authenticate

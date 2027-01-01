@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import Principal, get_current_principal, require_roles
 from app.api.schemas import (
+    AlertChannelCreateRequest,
+    AlertRuleCreateRequest,
+    AlertRuleUpdateRequest,
     ApiKeyCreateRequest,
     ApiKeyOut,
     DbEventIngestRequest,
@@ -22,6 +27,7 @@ from app.api.schemas import (
     IncidentCreateRequest,
     IncidentStatusRequest,
     LoginRequest,
+    MfaVerifyRequest,
     MitigationDecisionRequest,
     MitigationProposeRequest,
     RegisterRequest,
@@ -32,16 +38,27 @@ from app.api.schemas import (
 )
 from app.core.cache import cache_service
 from app.core.config import get_settings
+from app.core.events import event_bus, format_sse
 from app.core.security import (
+    build_totp_uri,
     create_access_token,
+    decrypt_secret,
     encrypt_secret,
     generate_api_key,
+    generate_backup_codes,
+    generate_totp_secret,
     hash_password,
+    parse_device_label,
+    verify_and_consume_backup_code,
     verify_password,
+    verify_totp_code,
 )
 from app.db.database import check_db_health, get_db
 from app.db.models import (
     AgentRun,
+    AlertChannel,
+    AlertDelivery,
+    AlertRule,
     ApiEndpoint,
     ApiKey,
     AuditLog,
@@ -53,9 +70,15 @@ from app.db.models import (
     ThreatAlert,
     TrafficEvent,
     User,
+    UserSession,
 )
 from app.db.repository import append_audit_log, verify_audit_chain
 from app.services.agentic_orchestrator import run_multi_agent_investigation
+from app.services.alerting_engine import (
+    compute_alert_stats,
+    mask_alert_target,
+    send_test_notification,
+)
 from app.services.bot_detector import bot_classifier
 from app.services.db_security_monitor import evaluate_db_activity, get_db_security_posture
 from app.services.incident_manager import (
@@ -71,6 +94,11 @@ from app.services.monitoring_engine import (
 )
 from app.services.policy_engine import decide_mitigation, propose_mitigation
 from app.services.predictive_engine import forecast_endpoint_risk
+from app.services.reporting_service import (
+    build_reliability_report,
+    export_report_csv,
+    export_report_html,
+)
 from app.services.simulator import _record_telemetry_event, simulate_attack_scenario
 from app.services.threat_detector import THREAT_RULES, inspect_request_for_threats
 
@@ -99,8 +127,27 @@ def health_check() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Authentication & API Keys
 # ---------------------------------------------------------------------------
+def _issue_session_token(request: Request, db: Session, user: User, mfa_verified: bool = False) -> str:
+    settings = get_settings()
+    jti = secrets.token_hex(16)
+    ip_addr = request.client.host if request.client else "unknown"
+    ua = request.headers.get("User-Agent", "")
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=settings.jwt_expire_minutes)
+    sess = UserSession(
+        user_id=user.id,
+        jti=jti,
+        ip_address=ip_addr,
+        user_agent=ua[:512],
+        device_label=parse_device_label(ua),
+        expires_at=expires_at,
+    )
+    db.add(sess)
+    db.commit()
+    return create_access_token(user.id, user.role, user.email, jti=jti, mfa_verified=mfa_verified)
+
+
 @router.post("/auth/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED, tags=["Auth"])
-def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> TokenResponse:
+def register(payload: RegisterRequest, request: Request, db: Session = Depends(get_db)) -> TokenResponse:
     existing = db.execute(select(User).where(User.email == payload.email.lower())).scalar_one_or_none()
     if existing:
         raise HTTPException(status_code=409, detail="Email is already registered")
@@ -121,12 +168,12 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> TokenRe
         resource_type="user",
         resource_id=user.id,
     )
-    token = create_access_token(user.id, user.role, user.email)
+    token = _issue_session_token(request, db, user, mfa_verified=False)
     return TokenResponse(access_token=token, user=UserOut.model_validate(user))
 
 
 @router.post("/auth/login", response_model=TokenResponse, tags=["Auth"])
-def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
+def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> TokenResponse:
     user = db.execute(select(User).where(User.email == payload.email.lower())).scalar_one_or_none()
     if not user or not verify_password(payload.password, user.password_hash):
         append_audit_log(
@@ -137,7 +184,28 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse
             outcome="failure",
         )
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    token = create_access_token(user.id, user.role, user.email)
+
+    mfa_ok = False
+    if user.mfa_enabled:
+        code = (payload.mfa_code or "").strip()
+        if not code:
+            raise HTTPException(
+                status_code=403,
+                detail="MFA_REQUIRED: Enter your 6-digit TOTP authenticator code or recovery code.",
+            )
+        secret = decrypt_secret(user.encrypted_totp_secret)
+        if verify_totp_code(secret, code):
+            mfa_ok = True
+        else:
+            ok_backup, remaining = verify_and_consume_backup_code(code, list(user.backup_code_hashes or []))
+            if not ok_backup:
+                append_audit_log(db, actor=user.email, actor_role=user.role, action="auth.mfa_failed", outcome="failure")
+                raise HTTPException(status_code=401, detail="Invalid MFA or recovery code")
+            user.backup_code_hashes = remaining
+            db.commit()
+            mfa_ok = True
+
+    token = _issue_session_token(request, db, user, mfa_verified=mfa_ok)
     append_audit_log(
         db,
         actor=user.email,
@@ -145,6 +213,7 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse
         action="auth.login",
         resource_type="user",
         resource_id=user.id,
+        details={"mfa_used": mfa_ok},
     )
     return TokenResponse(access_token=token, user=UserOut.model_validate(user))
 
@@ -816,6 +885,388 @@ def decide_mitigation_action(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     return _serialize_mitigation(updated)
+
+
+# ---------------------------------------------------------------------------
+# Live Server-Sent Events (SSE) Stream
+# ---------------------------------------------------------------------------
+@router.get("/stream/events", tags=["Real-Time Stream"])
+async def stream_events(request: Request):
+    """Stream real-time telemetry, threat alerts, incidents, and notification deliveries over SSE."""
+    sub = event_bus.subscribe()
+    _, queue = sub
+
+    async def event_generator():
+        try:
+            yield ":ok\n\n"
+            yield format_sse(
+                "connected",
+                {"status": "live", "subscribers": event_bus.subscriber_count()},
+            )
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    yield format_sse(msg["type"], msg)
+                except asyncio.TimeoutError:
+                    yield format_sse("heartbeat", {"subscribers": event_bus.subscriber_count()})
+        finally:
+            event_bus.unsubscribe(sub)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Identity Upgrades: TOTP MFA, Active Sessions & OAuth2 Status
+# ---------------------------------------------------------------------------
+@router.post("/auth/mfa/setup", tags=["Identity & MFA"])
+def mfa_setup(principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)) -> dict[str, Any]:
+    if principal.auth_type != "jwt":
+        raise HTTPException(status_code=400, detail="JWT authentication required")
+    user = db.get(User, principal.id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    secret = generate_totp_secret()
+    user.encrypted_totp_secret = encrypt_secret(secret)
+    user.mfa_enabled = False
+    db.commit()
+    return {
+        "secret": secret,
+        "otpauth_uri": build_totp_uri(secret, user.email),
+        "issuer": "PulseOps AI",
+        "period": 30,
+        "digits": 6,
+    }
+
+
+@router.post("/auth/mfa/enable", tags=["Identity & MFA"])
+def mfa_enable(
+    payload: MfaVerifyRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if principal.auth_type != "jwt":
+        raise HTTPException(status_code=400, detail="JWT authentication required")
+    user = db.get(User, principal.id)
+    if not user or not user.encrypted_totp_secret:
+        raise HTTPException(status_code=400, detail="Call /auth/mfa/setup first")
+    secret = decrypt_secret(user.encrypted_totp_secret)
+    if not verify_totp_code(secret, payload.code):
+        raise HTTPException(status_code=400, detail="Invalid 6-digit authenticator code")
+    plain_codes, hashed_codes = generate_backup_codes(6)
+    user.mfa_enabled = True
+    user.backup_code_hashes = hashed_codes
+    db.commit()
+    append_audit_log(db, actor=user.email, actor_role=user.role, action="auth.mfa_enabled", resource_type="user", resource_id=user.id)
+    return {"mfa_enabled": True, "backup_codes": plain_codes}
+
+
+@router.post("/auth/mfa/disable", tags=["Identity & MFA"])
+def mfa_disable(
+    payload: MfaVerifyRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if principal.auth_type != "jwt":
+        raise HTTPException(status_code=400, detail="JWT authentication required")
+    user = db.get(User, principal.id)
+    if not user or not user.mfa_enabled:
+        raise HTTPException(status_code=400, detail="MFA is not currently enabled")
+    secret = decrypt_secret(user.encrypted_totp_secret)
+    ok_totp = verify_totp_code(secret, payload.code)
+    ok_backup, _ = verify_and_consume_backup_code(payload.code, list(user.backup_code_hashes or []))
+    if not (ok_totp or ok_backup):
+        raise HTTPException(status_code=401, detail="Invalid MFA or recovery code")
+    user.mfa_enabled = False
+    user.encrypted_totp_secret = ""
+    user.backup_code_hashes = []
+    db.commit()
+    append_audit_log(db, actor=user.email, actor_role=user.role, action="auth.mfa_disabled", resource_type="user", resource_id=user.id)
+    return {"mfa_enabled": False}
+
+
+@router.get("/auth/sessions", tags=["Identity & MFA"])
+def list_sessions(principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    if principal.auth_type != "jwt":
+        raise HTTPException(status_code=400, detail="JWT authentication required")
+    rows = db.execute(
+        select(UserSession).where(UserSession.user_id == principal.id).order_by(desc(UserSession.last_seen_at)).limit(30)
+    ).scalars().all()
+    return [
+        {
+            "id": s.id,
+            "device_label": s.device_label,
+            "ip_address": s.ip_address,
+            "user_agent": s.user_agent,
+            "is_current": bool(principal.jti and s.jti == principal.jti),
+            "is_revoked": s.is_revoked,
+            "created_at": s.created_at.isoformat(),
+            "last_seen_at": s.last_seen_at.isoformat(),
+            "expires_at": s.expires_at.isoformat(),
+        }
+        for s in rows
+    ]
+
+
+@router.delete("/auth/sessions/{session_id}", tags=["Identity & MFA"])
+def revoke_session(
+    session_id: str,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    sess = db.get(UserSession, session_id)
+    if not sess or (sess.user_id != principal.id and principal.role != "admin"):
+        raise HTTPException(status_code=404, detail="Session not found")
+    sess.is_revoked = True
+    db.commit()
+    append_audit_log(db, actor=principal.email, actor_role=principal.role, action="auth.session_revoked", resource_type="user_session", resource_id=session_id)
+    return {"revoked": True, "id": session_id}
+
+
+@router.get("/auth/oauth/providers", tags=["Identity & MFA"])
+def list_oauth_providers() -> list[dict[str, Any]]:
+    return [
+        {"provider": "google", "label": "Google Workspace SSO", "protocol": "OAuth2 / OIDC", "configured": False},
+        {"provider": "github", "label": "GitHub Enterprise", "protocol": "OAuth2", "configured": False},
+        {"provider": "okta", "label": "Okta / SAML 2.0", "protocol": "OIDC / SAML", "configured": False},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Real-Time Alerting & Notification Engine
+# ---------------------------------------------------------------------------
+@router.get("/alerts/channels", tags=["Alerting"])
+def list_alert_channels(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = db.execute(select(AlertChannel).order_by(desc(AlertChannel.created_at))).scalars().all()
+    return [
+        {
+            "id": c.id,
+            "name": c.name,
+            "channel_type": c.channel_type,
+            "target_preview": c.target_preview,
+            "min_severity": c.min_severity,
+            "is_enabled": c.is_enabled,
+            "created_by": c.created_by,
+            "created_at": c.created_at.isoformat(),
+        }
+        for c in rows
+    ]
+
+
+@router.post("/alerts/channels", status_code=status.HTTP_201_CREATED, tags=["Alerting"])
+def create_alert_channel(
+    payload: AlertChannelCreateRequest,
+    principal: Principal = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if payload.channel_type != "email_log":
+        try:
+            validate_target_url(payload.target)
+        except SSRFValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    ch = AlertChannel(
+        name=payload.name.strip(),
+        channel_type=payload.channel_type,
+        encrypted_target=encrypt_secret(payload.target.strip()),
+        target_preview=mask_alert_target(payload.channel_type, payload.target),
+        min_severity=payload.min_severity,
+        is_enabled=True,
+        created_by=principal.email,
+    )
+    db.add(ch)
+    db.commit()
+    db.refresh(ch)
+    append_audit_log(db, actor=principal.email, actor_role=principal.role, action="alert_channel.create", resource_type="alert_channel", resource_id=ch.id, details={"name": ch.name, "type": ch.channel_type})
+    return {
+        "id": ch.id,
+        "name": ch.name,
+        "channel_type": ch.channel_type,
+        "target_preview": ch.target_preview,
+        "min_severity": ch.min_severity,
+        "is_enabled": ch.is_enabled,
+        "created_at": ch.created_at.isoformat(),
+    }
+
+
+@router.delete("/alerts/channels/{channel_id}", tags=["Alerting"])
+def delete_alert_channel(
+    channel_id: str,
+    principal: Principal = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ch = db.get(AlertChannel, channel_id)
+    if not ch:
+        raise HTTPException(status_code=404, detail="Channel not found")
+    db.delete(ch)
+    db.commit()
+    return {"deleted": True, "id": channel_id}
+
+
+@router.post("/alerts/channels/{channel_id}/test", tags=["Alerting"])
+async def test_alert_channel(channel_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+    ch = db.get(AlertChannel, channel_id)
+    if not ch:
+        raise HTTPException(status_code=404, detail="Channel not found")
+    d = await send_test_notification(db, ch)
+    return {
+        "id": d.id,
+        "channel_name": d.channel_name,
+        "status": d.status,
+        "http_status": d.http_status,
+        "error_message": d.error_message,
+        "created_at": d.created_at.isoformat(),
+    }
+
+
+@router.get("/alerts/rules", tags=["Alerting"])
+def list_alert_rules(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = db.execute(select(AlertRule).order_by(desc(AlertRule.created_at))).scalars().all()
+    return [
+        {
+            "id": r.id,
+            "name": r.name,
+            "event_type": r.event_type,
+            "min_severity": r.min_severity,
+            "cooldown_seconds": r.cooldown_seconds,
+            "escalate_after_minutes": r.escalate_after_minutes,
+            "channel_ids": r.channel_ids or [],
+            "is_enabled": r.is_enabled,
+            "last_triggered_at": r.last_triggered_at.isoformat() if r.last_triggered_at else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/alerts/rules", status_code=status.HTTP_201_CREATED, tags=["Alerting"])
+def create_alert_rule(
+    payload: AlertRuleCreateRequest,
+    principal: Principal = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    r = AlertRule(
+        name=payload.name.strip(),
+        event_type=payload.event_type,
+        min_severity=payload.min_severity,
+        cooldown_seconds=payload.cooldown_seconds,
+        escalate_after_minutes=payload.escalate_after_minutes,
+        channel_ids=payload.channel_ids,
+        is_enabled=True,
+    )
+    db.add(r)
+    db.commit()
+    db.refresh(r)
+    append_audit_log(db, actor=principal.email, actor_role=principal.role, action="alert_rule.create", resource_type="alert_rule", resource_id=r.id, details={"name": r.name})
+    return {
+        "id": r.id,
+        "name": r.name,
+        "event_type": r.event_type,
+        "min_severity": r.min_severity,
+        "cooldown_seconds": r.cooldown_seconds,
+        "escalate_after_minutes": r.escalate_after_minutes,
+        "channel_ids": r.channel_ids or [],
+        "is_enabled": r.is_enabled,
+    }
+
+
+@router.patch("/alerts/rules/{rule_id}", tags=["Alerting"])
+def update_alert_rule(
+    rule_id: str,
+    payload: AlertRuleUpdateRequest,
+    principal: Principal = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    r = db.get(AlertRule, rule_id)
+    if not r:
+        raise HTTPException(status_code=404, detail="Alert rule not found")
+    for k, v in payload.model_dump(exclude_none=True).items():
+        setattr(r, k, v)
+    db.commit()
+    db.refresh(r)
+    return {
+        "id": r.id,
+        "name": r.name,
+        "event_type": r.event_type,
+        "min_severity": r.min_severity,
+        "cooldown_seconds": r.cooldown_seconds,
+        "escalate_after_minutes": r.escalate_after_minutes,
+        "is_enabled": r.is_enabled,
+    }
+
+
+@router.delete("/alerts/rules/{rule_id}", tags=["Alerting"])
+def delete_alert_rule(
+    rule_id: str,
+    principal: Principal = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    r = db.get(AlertRule, rule_id)
+    if not r:
+        raise HTTPException(status_code=404, detail="Alert rule not found")
+    db.delete(r)
+    db.commit()
+    return {"deleted": True, "id": rule_id}
+
+
+@router.get("/alerts/deliveries", tags=["Alerting"])
+def list_alert_deliveries(limit: int = Query(default=40, ge=1, le=200), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = db.execute(select(AlertDelivery).order_by(desc(AlertDelivery.created_at)).limit(limit)).scalars().all()
+    return [
+        {
+            "id": d.id,
+            "channel_name": d.channel_name,
+            "channel_type": d.channel_type,
+            "dedup_key": d.dedup_key,
+            "severity": d.severity,
+            "title": d.title,
+            "message": d.message,
+            "status": d.status,
+            "http_status": d.http_status,
+            "error_message": d.error_message,
+            "escalation_level": d.escalation_level,
+            "created_at": d.created_at.isoformat(),
+        }
+        for d in rows
+    ]
+
+
+@router.get("/alerts/stats", tags=["Alerting"])
+def alert_stats(db: Session = Depends(get_db)) -> dict[str, Any]:
+    return compute_alert_stats(db)
+
+
+# ---------------------------------------------------------------------------
+# Historical Reliability Reports & Exports
+# ---------------------------------------------------------------------------
+@router.get("/reports/reliability", tags=["Reports"])
+def reliability_report(days: int = Query(default=30, ge=7, le=90), db: Session = Depends(get_db)) -> dict[str, Any]:
+    return build_reliability_report(db, days=days)
+
+
+@router.get("/reports/reliability/export.csv", tags=["Reports"])
+def reliability_report_csv(days: int = Query(default=30, ge=7, le=90), db: Session = Depends(get_db)):
+    report = build_reliability_report(db, days=days)
+    csv_text = export_report_csv(report)
+    return PlainTextResponse(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="pulseops-reliability-{days}d.csv"'},
+    )
+
+
+@router.get("/reports/reliability/export.html", tags=["Reports"])
+def reliability_report_html(days: int = Query(default=30, ge=7, le=90), db: Session = Depends(get_db)):
+    report = build_reliability_report(db, days=days)
+    return HTMLResponse(content=export_report_html(report))
 
 
 def _serialize_incident(r: Incident) -> dict[str, Any]:
