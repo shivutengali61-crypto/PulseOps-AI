@@ -267,7 +267,25 @@ export function IdentityPage({ user, onUserUpdated, onRequireAuth }: Props) {
                 <div className="text-xs font-semibold text-slate-900">{p.label}</div>
                 <div className="text-[11px] text-slate-500">{p.protocol}</div>
               </div>
-              <Badge label={p.configured ? 'Connected' : 'Ready to configure'} tone={p.configured ? 'emerald' : 'slate'} />
+              <div className="flex items-center gap-2">
+                {p.configured && (p.provider === 'google' || p.provider === 'github') ? (
+                  <button
+                    onClick={async () => {
+                      try {
+                        const data = await api.oauthStart(p.provider as 'google' | 'github');
+                        window.location.href = data.authorization_url;
+                      } catch (err) {
+                        setNotice({ tone: 'red', text: err instanceof Error ? err.message : 'OAuth start failed' });
+                      }
+                    }}
+                    className="px-2.5 py-1 text-[11px] font-medium rounded border border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100 cursor-pointer"
+                  >
+                    Sign in
+                  </button>
+                ) : (
+                  <Badge label={p.configured ? 'Configured' : 'Set env vars'} tone={p.configured ? 'emerald' : 'slate'} />
+                )}
+              </div>
             </div>
           ))}
         </div>

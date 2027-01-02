@@ -36,6 +36,7 @@ import type {
   Incident,
   LiveStreamEvent,
   MitigationAction,
+  OAuthProviderItem,
   ThreatAlert,
   ThreatRule,
   TrafficEvent,
@@ -59,6 +60,7 @@ const NAV: Array<{ id: Tab; label: string; icon: React.ElementType }> = [
 export default function App() {
   const [tab, setTab] = useState<Tab>('overview');
   const [user, setUser] = useState<User | null>(null);
+  const [oauthProviders, setOauthProviders] = useState<OAuthProviderItem[]>([]);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -124,9 +126,27 @@ export default function App() {
 
   useEffect(() => {
     refreshAll();
-    if (getStoredToken()) {
+    api.oauthProviders().then(setOauthProviders).catch(() => {});
+
+    // Consume OAuth JWT from URL fragment (#) and scrub it from history immediately
+    if (window.location.hash && window.location.hash.length > 1) {
+      const params = new URLSearchParams(window.location.hash.slice(1));
+      const oauthToken = params.get('oauth_token');
+      const oauthError = params.get('oauth_error');
+      if (oauthToken || oauthError) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        if (oauthToken) {
+          setStoredToken(oauthToken);
+          api.me().then(setUser).catch(() => setStoredToken(null));
+        } else if (oauthError) {
+          setAuthError(oauthError);
+          setShowAuthModal(true);
+        }
+      }
+    } else if (getStoredToken()) {
       api.me().then(setUser).catch(() => setStoredToken(null));
     }
+
     const timer = setInterval(refreshAll, 20000);
     return () => clearInterval(timer);
   }, [refreshAll]);
@@ -452,6 +472,42 @@ export default function App() {
                 {isSignUp ? 'Have an account? Sign in' : 'New here? Create a read-only account'}
               </button>
             </form>
+
+            <div className="mt-3 pt-3 border-t border-slate-100 space-y-2">
+              <div className="text-[10px] uppercase tracking-wider text-slate-400 text-center">Or continue with SSO</div>
+              <div className="grid grid-cols-2 gap-2">
+                {(['google', 'github'] as const).map((prov) => {
+                  const info = oauthProviders.find((p) => p.provider === prov);
+                  const enabled = Boolean(info?.configured);
+                  return (
+                    <button
+                      key={prov}
+                      id={`btn-oauth-${prov}`}
+                      type="button"
+                      disabled={!enabled}
+                      title={enabled ? `Sign in with ${prov === 'google' ? 'Google' : 'GitHub'}` : `Set ${prov.toUpperCase()}_OAUTH_CLIENT_ID and SECRET in .env`}
+                      onClick={async () => {
+                        setAuthError(null);
+                        try {
+                          const data = await api.oauthStart(prov);
+                          window.location.href = data.authorization_url;
+                        } catch (err) {
+                          setAuthError(err instanceof Error ? err.message : `${prov} OAuth unavailable`);
+                        }
+                      }}
+                      className={`py-1.5 px-2.5 text-xs font-medium rounded-md border transition-colors ${
+                        enabled
+                          ? 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50 cursor-pointer'
+                          : 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed'
+                      }`}
+                    >
+                      {prov === 'google' ? 'Google' : 'GitHub'}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500">
               Sign in with your account, sign up for a viewer account, or enable <code className="font-mono-num">SEED_DEMO_DATA=true</code> with your own credentials in <code className="font-mono-num">.env</code>.
             </div>

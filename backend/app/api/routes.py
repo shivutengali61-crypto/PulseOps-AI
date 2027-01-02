@@ -8,8 +8,10 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from urllib.parse import urlencode
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
@@ -81,6 +83,7 @@ from app.services.alerting_engine import (
     send_test_notification,
 )
 from app.services.bot_detector import bot_classifier
+from app.services.crawler_verify import claimed_crawler, verify_crawler_async
 from app.services.db_security_monitor import evaluate_db_activity, get_db_security_posture
 from app.services.incident_manager import (
     compute_reliability_kpis,
@@ -92,6 +95,14 @@ from app.services.monitoring_engine import (
     execute_and_record_probe,
     get_endpoint_latency_stats,
     validate_target_url,
+)
+from app.services.oauth_service import (
+    OAuthError,
+    OAuthNotConfiguredError,
+    consume_oauth_state,
+    create_oauth_authorization,
+    exchange_code_for_profile,
+    get_oauth_providers_status,
 )
 from app.services.policy_engine import decide_mitigation, propose_mitigation
 from app.services.predictive_engine import forecast_endpoint_risk
@@ -568,6 +579,12 @@ async def ingest_and_analyze_telemetry(
         await request.body(),
         request.headers.get("X-Signature", ""),
     )
+    has_key = signed and payload.has_authorized_api_key
+    crawler_verified: bool | None = None
+    claimed = claimed_crawler(payload.user_agent)
+    if claimed and not has_key:
+        crawler_verified = await verify_crawler_async(claimed, payload.source_ip)
+
     res = _record_telemetry_event(
         db,
         endpoint_id=payload.endpoint_id,
@@ -582,7 +599,8 @@ async def ingest_and_analyze_telemetry(
         unique_paths_per_min=payload.unique_paths_per_min,
         auth_fail_ratio=payload.auth_fail_ratio,
         avg_interval_ms=payload.avg_interval_ms,
-        has_authorized_api_key=signed and payload.has_authorized_api_key,
+        has_authorized_api_key=has_key,
+        crawler_verified=crawler_verified,
     )
     created_incident_id = None
     if res["threat"]["threat_score"] >= 80 or res["bot"]["bot_class"] == "malicious_bot":
@@ -1044,11 +1062,99 @@ def revoke_session(
 
 @router.get("/auth/oauth/providers", tags=["Identity & MFA"])
 def list_oauth_providers() -> list[dict[str, Any]]:
-    return [
-        {"provider": "google", "label": "Google Workspace SSO", "protocol": "OAuth2 / OIDC", "configured": False},
-        {"provider": "github", "label": "GitHub Enterprise", "protocol": "OAuth2", "configured": False},
-        {"provider": "okta", "label": "Okta / SAML 2.0", "protocol": "OIDC / SAML", "configured": False},
-    ]
+    return get_oauth_providers_status()
+
+
+@router.get("/auth/oauth/{provider}/start", tags=["Identity & MFA"])
+def oauth_start(provider: str, redirect: bool = Query(default=False)):
+    """Initiate OAuth 2.0 PKCE (S256) flow with a single-use CSRF state token."""
+    try:
+        data = create_oauth_authorization(provider.lower())
+    except OAuthNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except OAuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if redirect:
+        return RedirectResponse(url=data["authorization_url"], status_code=302)
+    return data
+
+
+@router.get("/auth/oauth/{provider}/callback", tags=["Identity & MFA"])
+async def oauth_callback(
+    provider: str,
+    request: Request,
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    error: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    """Validate single-use CSRF state, exchange code + PKCE verifier, enforce verified email, and issue session JWT via URL fragment."""
+    provider = provider.lower()
+    frontend = get_settings().frontend_base_url.rstrip("/")
+
+    def _error_redirect(msg: str) -> RedirectResponse:
+        return RedirectResponse(url=f"{frontend}/#{urlencode({'oauth_error': msg})}", status_code=302)
+
+    if error:
+        return _error_redirect(f"{provider}_denied:{error}")
+
+    try:
+        state_record = consume_oauth_state(provider, state)
+        profile = await exchange_code_for_profile(
+            provider,
+            code,
+            str(state_record["code_verifier"]),
+        )
+    except OAuthNotConfiguredError as exc:
+        return _error_redirect(str(exc))
+    except OAuthError as exc:
+        return _error_redirect(str(exc))
+
+    email = profile["email"]
+    user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
+    is_new_user = False
+    if user is None:
+        is_new_user = True
+        # Least privilege: new OAuth accounts always receive read-only viewer role
+        # and an unusable random password hash (cannot sign in with empty password).
+        user = User(
+            email=email,
+            full_name=profile["full_name"],
+            role="viewer",
+            password_hash=hash_password(secrets.token_urlsafe(32)),
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+    elif not user.is_active:
+        return _error_redirect("Account is inactive")
+    elif user.mfa_enabled:
+        # Never allow SSO to silently bypass TOTP MFA on an MFA-protected account.
+        append_audit_log(
+            db,
+            actor=user.email,
+            actor_role=user.role,
+            action="auth.oauth_mfa_blocked",
+            resource_type="user",
+            resource_id=user.id,
+            outcome="failure",
+            details={"provider": provider},
+        )
+        return _error_redirect("MFA_REQUIRED: Sign in with your password and TOTP authenticator code.")
+
+    token = _issue_session_token(request, db, user, mfa_verified=False)
+    append_audit_log(
+        db,
+        actor=user.email,
+        actor_role=user.role,
+        action="auth.oauth_login",
+        resource_type="user",
+        resource_id=user.id,
+        details={"provider": provider, "created_viewer_account": is_new_user},
+    )
+    # Return token via URL fragment (#) so it is never sent in HTTP logs or Referer headers.
+    return RedirectResponse(url=f"{frontend}/#{urlencode({'oauth_token': token})}", status_code=302)
 
 
 # ---------------------------------------------------------------------------

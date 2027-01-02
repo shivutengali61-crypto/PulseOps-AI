@@ -84,6 +84,29 @@ class CacheService:
         with self._lock:
             self._memory_store[key] = (time.monotonic() + ttl_seconds, raw)
 
+    def pop_json(self, key: str) -> Any | None:
+        """Read and remove a key atomically so CSRF state values are strictly single-use."""
+        if self._redis is not None:
+            try:
+                if hasattr(self._redis, "getdel"):
+                    raw = self._redis.getdel(key)
+                else:
+                    pipe = self._redis.pipeline()
+                    pipe.get(key)
+                    pipe.delete(key)
+                    raw = pipe.execute()[0]
+                return json.loads(raw) if raw else None
+            except Exception:
+                pass
+        with self._lock:
+            entry = self._memory_store.pop(key, None)
+            if not entry:
+                return None
+            expires_at, raw = entry
+            if time.monotonic() > expires_at:
+                return None
+            return json.loads(raw)
+
     def check_rate_limit(self, bucket: str, limit: int, window_seconds: int) -> tuple[bool, int]:
         """Return (allowed, remaining) for a sliding time window."""
         now = time.time()

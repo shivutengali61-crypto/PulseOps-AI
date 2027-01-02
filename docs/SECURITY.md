@@ -8,3 +8,5 @@
 - **Prompt-Injection Defense:** Gemini requests send API keys strictly in `x-goog-api-key` headers, redact secrets before egress, isolate untrusted telemetry in random nonce-delimited envelopes, and validate JSON responses with Pydantic before storage.
 - **SQL Injection Boundary:** 100% SQLAlchemy 2.0 parameterized ORM queries.
 - **Security Headers & Rate Limiting:** Every response sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `X-Request-ID`, and sliding-window rate-limit headers.
+- **OAuth 2.0 Sign-In (Google & GitHub):** Uses Authorization Code flow with RFC 7636 PKCE (`S256`), single-use 256-bit CSRF `state` stored in Redis/memory (`pop_json`), verified-email enforcement, least-privilege `viewer` role for newly created accounts, and URL fragment (`#oauth_token=`) delivery so tokens never appear in server query logs or `Referer` headers. Accounts with TOTP MFA enabled are blocked from silent SSO bypass (`MFA_REQUIRED`).
+- **Crawler DNS Verification:** Reverse + forward DNS lookups for claimed Googlebot/Bingbot traffic run off the event loop via `asyncio.to_thread` with a bounded 10-minute TTL cache.

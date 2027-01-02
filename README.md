@@ -99,7 +99,8 @@ Dashboard: `http://localhost:5173`
 ### 3. Authentication & Optional Local Sample Data
 
 By default, no accounts or sample telemetry are seeded (`SEED_DEMO_DATA=false`). Either:
-- Register an account via `POST /api/v1/auth/register`, **or**
+- Sign up for a read-only `viewer` account via the UI or `POST /api/v1/auth/register`,
+- Configure optional **Google / GitHub OAuth 2.0 (PKCE S256)** by setting `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` or `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET` in `.env` (callback URL: `<OAUTH_REDIRECT_BASE_URL>/api/v1/auth/oauth/<provider>/callback`; new accounts default to `viewer`), **or**
 - For local exploration only, set `SEED_DEMO_DATA=true` along with strong unique `DEMO_ADMIN_EMAIL` and `DEMO_ADMIN_PASSWORD` values in `.env`. Never use those credentials on a deployed instance.
 
 ### 4. Full Production Stack (Docker Compose)

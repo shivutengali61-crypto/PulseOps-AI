@@ -410,6 +410,7 @@ def _record_telemetry_event(
     auth_fail_ratio: float = 0.0,
     avg_interval_ms: float = 1200.0,
     has_authorized_api_key: bool = False,
+    crawler_verified: bool | None = None,
     recorded_at: datetime | None = None,
 ) -> dict[str, Any]:
     threat = inspect_request_for_threats(
@@ -431,6 +432,7 @@ def _record_telemetry_event(
         avg_interval_ms=avg_interval_ms,
         threat_score=threat["threat_score"],
         has_authorized_api_key=has_authorized_api_key,
+        crawler_verified=crawler_verified,
     )
     ev = TrafficEvent(
         request_id=f"req_{secrets.token_hex(6)}",

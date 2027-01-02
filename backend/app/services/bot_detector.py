@@ -68,6 +68,7 @@ class BotIntelligenceClassifier:
         threat_score: float = 0.0,
         has_authorized_api_key: bool = False,
         source_ip: str | None = None,
+        crawler_verified: bool | None = None,
     ) -> dict[str, Any]:
         ua = (user_agent or "").strip()
         signals: list[str] = []
@@ -75,7 +76,15 @@ class BotIntelligenceClassifier:
 
         # A Googlebot/Bingbot name is only a claim until DNS confirms the source IP.
         crawler = claimed_crawler(ua)
-        impersonation = bool(crawler and not has_authorized_api_key and not (source_ip and verify_crawler(crawler, source_ip)))
+        if crawler and not has_authorized_api_key:
+            is_verified = (
+                crawler_verified
+                if crawler_verified is not None
+                else bool(source_ip and verify_crawler(crawler, source_ip))
+            )
+            impersonation = not is_verified
+        else:
+            impersonation = False
         if impersonation:
             signals.append(f"unverified_{crawler}_claim")
             risk += 40

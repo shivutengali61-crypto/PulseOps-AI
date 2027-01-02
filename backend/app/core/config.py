@@ -61,6 +61,14 @@ class Settings(BaseSettings):
     demo_analyst_email: str = ""
     demo_analyst_password: str = ""
 
+    # Optional OAuth 2.0 / OIDC Login (Google & GitHub)
+    frontend_base_url: str = "http://localhost:5173"
+    oauth_redirect_base_url: str = "http://localhost:8000"
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: str = ""
+    github_oauth_client_id: str = ""
+    github_oauth_client_secret: str = ""
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

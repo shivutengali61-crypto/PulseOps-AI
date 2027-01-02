@@ -84,6 +84,8 @@ export const api = {
   sessions: () => request<UserSessionItem[]>('/auth/sessions'),
   revokeSession: (id: string) => request<{ revoked: boolean }>(`/auth/sessions/${id}`, { method: 'DELETE' }),
   oauthProviders: () => request<OAuthProviderItem[]>('/auth/oauth/providers'),
+  oauthStart: (provider: 'google' | 'github') =>
+    request<{ provider: string; state: string; authorization_url: string }>(`/auth/oauth/${provider}/start`),
 
   overview: () => request<DashboardOverview>('/dashboard/overview'),
   endpoints: () => request<ApiEndpoint[]>('/endpoints'),
