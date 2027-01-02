@@ -34,6 +34,7 @@ class UserOut(BaseModel):
     email: str
     full_name: str
     role: str
+    auth_provider: str = "local"
     is_active: bool
     mfa_enabled: bool
     created_at: datetime

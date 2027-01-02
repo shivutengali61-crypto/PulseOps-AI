@@ -12,6 +12,7 @@ import type {
   DbSecurityEvent,
   Incident,
   IncidentTimelineItem,
+  LinkedOAuthIdentity,
   MitigationAction,
   OAuthProviderItem,
   ReliabilityReport,
@@ -84,8 +85,11 @@ export const api = {
   sessions: () => request<UserSessionItem[]>('/auth/sessions'),
   revokeSession: (id: string) => request<{ revoked: boolean }>(`/auth/sessions/${id}`, { method: 'DELETE' }),
   oauthProviders: () => request<OAuthProviderItem[]>('/auth/oauth/providers'),
-  oauthStart: (provider: 'google' | 'github') =>
-    request<{ provider: string; state: string; authorization_url: string }>(`/auth/oauth/${provider}/start`),
+  oauthStart: (provider: 'google' | 'github', link = false) =>
+    request<{ provider: string; state: string; authorization_url: string }>(`/auth/oauth/${provider}/start${link ? '?link=true' : ''}`),
+  oauthIdentities: () => request<LinkedOAuthIdentity[]>('/auth/oauth/identities'),
+  unlinkOAuthIdentity: (provider: string) =>
+    request<{ unlinked: boolean; provider: string }>(`/auth/oauth/identities/${encodeURIComponent(provider)}`, { method: 'DELETE' }),
 
   overview: () => request<DashboardOverview>('/dashboard/overview'),
   endpoints: () => request<ApiEndpoint[]>('/endpoints'),

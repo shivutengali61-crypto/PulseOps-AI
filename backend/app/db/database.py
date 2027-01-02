@@ -62,6 +62,8 @@ def init_db() -> None:
             if "backup_code_hashes" not in existing_cols:
                 col_type = "JSON" if engine.dialect.name != "sqlite" else "TEXT"
                 conn.execute(text(f"ALTER TABLE users ADD COLUMN backup_code_hashes {col_type} NOT NULL DEFAULT '[]'"))
+            if "auth_provider" not in existing_cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN auth_provider VARCHAR(32) NOT NULL DEFAULT 'local'"))
 
 
 def get_db() -> Generator[Session, None, None]:

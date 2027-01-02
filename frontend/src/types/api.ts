@@ -3,8 +3,16 @@ export interface User {
   email: string;
   full_name: string;
   role: 'viewer' | 'analyst' | 'admin' | string;
+  auth_provider?: string;
   is_active: boolean;
   mfa_enabled: boolean;
+  created_at: string;
+}
+
+export interface LinkedOAuthIdentity {
+  id: string;
+  provider: string;
+  email: string;
   created_at: string;
 }
 

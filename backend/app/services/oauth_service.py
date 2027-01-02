@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import secrets
 import time
 from typing import Any
@@ -26,6 +27,7 @@ from app.core.config import get_settings
 
 SUPPORTED_PROVIDERS = ("google", "github")
 OAUTH_STATE_TTL_SECONDS = 600
+OAUTH_STATE_COOKIE = "pulseops_oauth_state"
 
 
 class OAuthError(RuntimeError):
@@ -88,7 +90,14 @@ def generate_pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
-def create_oauth_authorization(provider: str) -> dict[str, str]:
+def verify_state_cookie(cookie_state: str | None, query_state: str) -> bool:
+    """Require the browser's HttpOnly OAuth state cookie to match the callback query state."""
+    if not (cookie_state and query_state):
+        return False
+    return hmac.compare_digest(cookie_state.encode("utf-8"), query_state.encode("utf-8"))
+
+
+def create_oauth_authorization(provider: str, *, link_user_id: str | None = None) -> dict[str, str]:
     """Create CSRF state + PKCE pair, persist state in TTL store, and build vendor auth URL."""
     if provider not in SUPPORTED_PROVIDERS:
         raise OAuthError(f"Unsupported OAuth provider: {provider}")
@@ -102,7 +111,12 @@ def create_oauth_authorization(provider: str) -> dict[str, str]:
 
     cache_service.set_json(
         f"oauth_state:{state}",
-        {"provider": provider, "code_verifier": verifier, "created_at": int(time.time())},
+        {
+            "provider": provider,
+            "code_verifier": verifier,
+            "link_user_id": link_user_id,
+            "created_at": int(time.time()),
+        },
         ttl_seconds=OAUTH_STATE_TTL_SECONDS,
     )
 
@@ -133,10 +147,14 @@ def create_oauth_authorization(provider: str) -> dict[str, str]:
     return {"provider": provider, "state": state, "authorization_url": auth_url}
 
 
-def consume_oauth_state(provider: str, state: str) -> dict[str, Any]:
-    """Consume single-use CSRF state token; reject missing, expired, replayed, or cross-provider states."""
+def consume_oauth_state(provider: str, state: str, *, cookie_state: str | None = None) -> dict[str, Any]:
+    """Validate browser cookie binding and consume single-use CSRF state token."""
     if not state:
         raise OAuthError("Missing OAuth state parameter")
+    # Check browser cookie binding before consuming server-side state so an attacker
+    # sending a crafted callback link cannot burn a victim's legitimate pending state.
+    if not verify_state_cookie(cookie_state, state):
+        raise OAuthError("OAuth state cookie missing or does not match browser session")
     record = cache_service.pop_json(f"oauth_state:{state}")
     if not record or not isinstance(record, dict):
         raise OAuthError("Invalid or expired OAuth state")

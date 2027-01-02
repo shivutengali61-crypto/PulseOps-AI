@@ -10,8 +10,8 @@ from typing import Any
 
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Header, Query, Request, status
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
@@ -70,6 +70,7 @@ from app.db.models import (
     IncidentTimeline,
     MetricSample,
     MitigationAction,
+    OAuthIdentity,
     ThreatAlert,
     TrafficEvent,
     User,
@@ -97,6 +98,8 @@ from app.services.monitoring_engine import (
     validate_target_url,
 )
 from app.services.oauth_service import (
+    OAUTH_STATE_COOKIE,
+    OAUTH_STATE_TTL_SECONDS,
     OAuthError,
     OAuthNotConfiguredError,
     consume_oauth_state,
@@ -1065,19 +1068,50 @@ def list_oauth_providers() -> list[dict[str, Any]]:
     return get_oauth_providers_status()
 
 
+def _oauth_cookie_secure() -> bool:
+    return get_settings().oauth_redirect_base_url.lower().startswith("https://")
+
+
 @router.get("/auth/oauth/{provider}/start", tags=["Identity & MFA"])
-def oauth_start(provider: str, redirect: bool = Query(default=False)):
-    """Initiate OAuth 2.0 PKCE (S256) flow with a single-use CSRF state token."""
+def oauth_start(
+    provider: str,
+    redirect: bool = Query(default=False),
+    link: bool = Query(default=False),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Initiate OAuth 2.0 PKCE (S256) flow with a browser-bound HttpOnly CSRF state cookie."""
+    link_user_id: str | None = None
+    if link:
+        # Linking requires an authenticated JWT session so users prove ownership of
+        # their existing password account before attaching Google or GitHub.
+        principal = get_current_principal(authorization=authorization, x_api_key=None, db=db)
+        if principal.auth_type != "jwt":
+            raise HTTPException(status_code=400, detail="JWT authentication required to link an OAuth provider")
+        link_user_id = principal.id
+
     try:
-        data = create_oauth_authorization(provider.lower())
+        data = create_oauth_authorization(provider.lower(), link_user_id=link_user_id)
     except OAuthNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except OAuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    if redirect:
-        return RedirectResponse(url=data["authorization_url"], status_code=302)
-    return data
+    resp: RedirectResponse | JSONResponse = (
+        RedirectResponse(url=data["authorization_url"], status_code=302)
+        if redirect
+        else JSONResponse(content=data)
+    )
+    resp.set_cookie(
+        key=OAUTH_STATE_COOKIE,
+        value=data["state"],
+        max_age=OAUTH_STATE_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=_oauth_cookie_secure(),
+        path="/api/v1/auth/oauth",
+    )
+    return resp
 
 
 @router.get("/auth/oauth/{provider}/callback", tags=["Identity & MFA"])
@@ -1089,18 +1123,29 @@ async def oauth_callback(
     error: str = Query(default=""),
     db: Session = Depends(get_db),
 ):
-    """Validate single-use CSRF state, exchange code + PKCE verifier, enforce verified email, and issue session JWT via URL fragment."""
+    """Validate browser-bound state cookie + single-use state, exchange PKCE code, and never auto-link unlinked password accounts by email."""
     provider = provider.lower()
     frontend = get_settings().frontend_base_url.rstrip("/")
 
+    def _clear_cookie(resp: RedirectResponse) -> RedirectResponse:
+        resp.delete_cookie(
+            key=OAUTH_STATE_COOKIE,
+            path="/api/v1/auth/oauth",
+            httponly=True,
+            samesite="lax",
+            secure=_oauth_cookie_secure(),
+        )
+        return resp
+
     def _error_redirect(msg: str) -> RedirectResponse:
-        return RedirectResponse(url=f"{frontend}/#{urlencode({'oauth_error': msg})}", status_code=302)
+        return _clear_cookie(RedirectResponse(url=f"{frontend}/#{urlencode({'oauth_error': msg})}", status_code=302))
 
     if error:
         return _error_redirect(f"{provider}_denied:{error}")
 
+    cookie_state = request.cookies.get(OAUTH_STATE_COOKIE)
     try:
-        state_record = consume_oauth_state(provider, state)
+        state_record = consume_oauth_state(provider, state, cookie_state=cookie_state)
         profile = await exchange_code_for_profile(
             provider,
             code,
@@ -1112,49 +1157,168 @@ async def oauth_callback(
         return _error_redirect(str(exc))
 
     email = profile["email"]
-    user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
+    provider_uid = profile["provider_user_id"]
+    if not provider_uid:
+        return _error_redirect("Provider response missing user identifier")
+
+    link_user_id = state_record.get("link_user_id")
+    existing_identity = db.execute(
+        select(OAuthIdentity).where(
+            OAuthIdentity.provider == provider,
+            OAuthIdentity.provider_user_id == provider_uid,
+        )
+    ).scalar_one_or_none()
+
     is_new_user = False
-    if user is None:
+    audit_action = "auth.oauth_login"
+
+    if link_user_id:
+        # Explicit authenticated linking flow: attach provider identity to signed-in user.
+        user = db.get(User, link_user_id)
+        if not user or not user.is_active:
+            return _error_redirect("Authenticated user not found or inactive")
+        if existing_identity and existing_identity.user_id != user.id:
+            return _error_redirect(f"This {provider.title()} account is already linked to another user.")
+        if existing_identity is None:
+            db.add(
+                OAuthIdentity(
+                    user_id=user.id,
+                    provider=provider,
+                    provider_user_id=provider_uid,
+                    email=email,
+                )
+            )
+            db.commit()
+        audit_action = "auth.oauth_linked"
+    elif existing_identity is not None:
+        user = db.get(User, existing_identity.user_id)
+        if not user or not user.is_active:
+            return _error_redirect("Account is inactive")
+        if user.mfa_enabled:
+            append_audit_log(
+                db,
+                actor=user.email,
+                actor_role=user.role,
+                action="auth.oauth_mfa_blocked",
+                resource_type="user",
+                resource_id=user.id,
+                outcome="failure",
+                details={"provider": provider},
+            )
+            return _error_redirect("MFA_REQUIRED: Sign in with your password and TOTP authenticator code.")
+    else:
+        # Prevent pre-account takeover: NEVER auto-link an OAuth identity to an existing
+        # password/other-provider account based on matching email alone.
+        email_owner = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
+        if email_owner is not None:
+            append_audit_log(
+                db,
+                actor=email,
+                actor_role=email_owner.role,
+                action="auth.oauth_email_collision_blocked",
+                resource_type="user",
+                resource_id=email_owner.id,
+                outcome="failure",
+                details={"provider": provider, "existing_auth_provider": email_owner.auth_provider},
+            )
+            return _error_redirect(
+                "ACCOUNT_EXISTS_LINK_REQUIRED: An account already exists for this email. "
+                f"Sign in with your existing method first, then link {provider.title()} from Identity & MFA."
+            )
+
         is_new_user = True
-        # Least privilege: new OAuth accounts always receive read-only viewer role
-        # and an unusable random password hash (cannot sign in with empty password).
         user = User(
             email=email,
             full_name=profile["full_name"],
             role="viewer",
+            auth_provider=provider,
             password_hash=hash_password(secrets.token_urlsafe(32)),
         )
         db.add(user)
+        db.flush()
+        db.add(
+            OAuthIdentity(
+                user_id=user.id,
+                provider=provider,
+                provider_user_id=provider_uid,
+                email=email,
+            )
+        )
         db.commit()
         db.refresh(user)
-    elif not user.is_active:
-        return _error_redirect("Account is inactive")
-    elif user.mfa_enabled:
-        # Never allow SSO to silently bypass TOTP MFA on an MFA-protected account.
-        append_audit_log(
-            db,
-            actor=user.email,
-            actor_role=user.role,
-            action="auth.oauth_mfa_blocked",
-            resource_type="user",
-            resource_id=user.id,
-            outcome="failure",
-            details={"provider": provider},
-        )
-        return _error_redirect("MFA_REQUIRED: Sign in with your password and TOTP authenticator code.")
 
     token = _issue_session_token(request, db, user, mfa_verified=False)
     append_audit_log(
         db,
         actor=user.email,
         actor_role=user.role,
-        action="auth.oauth_login",
+        action=audit_action,
         resource_type="user",
         resource_id=user.id,
         details={"provider": provider, "created_viewer_account": is_new_user},
     )
     # Return token via URL fragment (#) so it is never sent in HTTP logs or Referer headers.
-    return RedirectResponse(url=f"{frontend}/#{urlencode({'oauth_token': token})}", status_code=302)
+    return _clear_cookie(RedirectResponse(url=f"{frontend}/#{urlencode({'oauth_token': token})}", status_code=302))
+
+
+@router.get("/auth/oauth/identities", tags=["Identity & MFA"])
+def list_linked_oauth_identities(
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    if principal.auth_type != "jwt":
+        raise HTTPException(status_code=400, detail="JWT authentication required")
+    rows = db.execute(
+        select(OAuthIdentity).where(OAuthIdentity.user_id == principal.id).order_by(OAuthIdentity.created_at.asc())
+    ).scalars().all()
+    return [
+        {
+            "id": r.id,
+            "provider": r.provider,
+            "email": r.email,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.delete("/auth/oauth/identities/{provider}", tags=["Identity & MFA"])
+def unlink_oauth_identity(
+    provider: str,
+    principal: Principal = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if principal.auth_type != "jwt":
+        raise HTTPException(status_code=400, detail="JWT authentication required")
+    provider = provider.lower()
+    user = db.get(User, principal.id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    rows = db.execute(
+        select(OAuthIdentity).where(OAuthIdentity.user_id == principal.id)
+    ).scalars().all()
+    target = next((r for r in rows if r.provider == provider), None)
+    if not target:
+        raise HTTPException(status_code=404, detail=f"No linked {provider} identity found")
+    if user.auth_provider != "local" and len(rows) <= 1:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot unlink your only sign-in method without another linked provider.",
+        )
+
+    db.delete(target)
+    db.commit()
+    append_audit_log(
+        db,
+        actor=user.email,
+        actor_role=user.role,
+        action="auth.oauth_unlinked",
+        resource_type="user",
+        resource_id=user.id,
+        details={"provider": provider},
+    )
+    return {"unlinked": True, "provider": provider}
 
 
 # ---------------------------------------------------------------------------

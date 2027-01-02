@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { KeyRound, Laptop, Lock, ShieldCheck, Trash2 } from 'lucide-react';
 import { Badge, SectionHeader, formatTimeAgo } from '../components/ui';
 import { api } from '../lib/api';
-import type { ApiKeyItem, OAuthProviderItem, User, UserSessionItem } from '../types/api';
+import type { ApiKeyItem, LinkedOAuthIdentity, OAuthProviderItem, User, UserSessionItem } from '../types/api';
 
 interface Props {
   user: User | null;
@@ -14,6 +14,7 @@ export function IdentityPage({ user, onUserUpdated, onRequireAuth }: Props) {
   const [sessions, setSessions] = useState<UserSessionItem[]>([]);
   const [apiKeys, setApiKeys] = useState<ApiKeyItem[]>([]);
   const [providers, setProviders] = useState<OAuthProviderItem[]>([]);
+  const [linkedIdentities, setLinkedIdentities] = useState<LinkedOAuthIdentity[]>([]);
   const [notice, setNotice] = useState<{ tone: 'emerald' | 'red'; text: string } | null>(null);
 
   const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauth_uri: string } | null>(null);
@@ -26,11 +27,19 @@ export function IdentityPage({ user, onUserUpdated, onRequireAuth }: Props) {
 
   async function loadIdentity() {
     api.oauthProviders().then(setProviders).catch(() => {});
-    if (!user) return;
+    if (!user) {
+      setLinkedIdentities([]);
+      return;
+    }
     try {
-      const [s, k] = await Promise.all([api.sessions(), api.apiKeys().catch(() => [])]);
+      const [s, k, li] = await Promise.all([
+        api.sessions(),
+        api.apiKeys().catch(() => []),
+        api.oauthIdentities().catch(() => []),
+      ]);
       setSessions(s);
       setApiKeys(k);
+      setLinkedIdentities(li);
     } catch {
       // handled gracefully
     }
@@ -268,23 +277,50 @@ export function IdentityPage({ user, onUserUpdated, onRequireAuth }: Props) {
                 <div className="text-[11px] text-slate-500">{p.protocol}</div>
               </div>
               <div className="flex items-center gap-2">
-                {p.configured && (p.provider === 'google' || p.provider === 'github') ? (
-                  <button
-                    onClick={async () => {
-                      try {
-                        const data = await api.oauthStart(p.provider as 'google' | 'github');
-                        window.location.href = data.authorization_url;
-                      } catch (err) {
-                        setNotice({ tone: 'red', text: err instanceof Error ? err.message : 'OAuth start failed' });
-                      }
-                    }}
-                    className="px-2.5 py-1 text-[11px] font-medium rounded border border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100 cursor-pointer"
-                  >
-                    Sign in
-                  </button>
-                ) : (
-                  <Badge label={p.configured ? 'Configured' : 'Set env vars'} tone={p.configured ? 'emerald' : 'slate'} />
-                )}
+                {(() => {
+                  const linked = linkedIdentities.find((li) => li.provider === p.provider);
+                  if (user && linked) {
+                    return (
+                      <>
+                        <Badge label="Linked" tone="emerald" />
+                        <button
+                          onClick={async () => {
+                            setNotice(null);
+                            try {
+                              await api.unlinkOAuthIdentity(p.provider);
+                              setNotice({ tone: 'emerald', text: `Unlinked ${p.label} from your account.` });
+                              loadIdentity();
+                            } catch (err) {
+                              setNotice({ tone: 'red', text: err instanceof Error ? err.message : 'Unlink failed' });
+                            }
+                          }}
+                          className="px-2 py-1 text-[11px] rounded border border-red-200 text-red-700 hover:bg-red-50 cursor-pointer"
+                        >
+                          Unlink
+                        </button>
+                      </>
+                    );
+                  }
+                  if (p.configured && (p.provider === 'google' || p.provider === 'github')) {
+                    return (
+                      <button
+                        onClick={async () => {
+                          setNotice(null);
+                          try {
+                            const data = await api.oauthStart(p.provider as 'google' | 'github', Boolean(user));
+                            window.location.href = data.authorization_url;
+                          } catch (err) {
+                            setNotice({ tone: 'red', text: err instanceof Error ? err.message : 'OAuth start failed' });
+                          }
+                        }}
+                        className="px-2.5 py-1 text-[11px] font-medium rounded border border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100 cursor-pointer"
+                      >
+                        {user ? 'Link' : 'Sign in'}
+                      </button>
+                    );
+                  }
+                  return <Badge label={p.configured ? 'Configured' : 'Set env vars'} tone={p.configured ? 'emerald' : 'slate'} />;
+                })()}
               </div>
             </div>
           ))}
