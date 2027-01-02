@@ -51,6 +51,7 @@ from app.core.security import (
     parse_device_label,
     verify_and_consume_backup_code,
     verify_password,
+    verify_signature,
     verify_totp_code,
 )
 from app.db.database import check_db_health, get_db
@@ -154,7 +155,7 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
     user = User(
         email=payload.email.lower(),
         full_name=payload.full_name.strip(),
-        role="analyst",
+        role="viewer",
         password_hash=hash_password(payload.password),
     )
     db.add(user)
@@ -556,8 +557,17 @@ def list_traffic_events(
 
 
 @router.post("/telemetry/ingest", tags=["Bots & Threats"])
-def ingest_and_analyze_telemetry(payload: TelemetryIngestRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+async def ingest_and_analyze_telemetry(
+    payload: TelemetryIngestRequest, request: Request, db: Session = Depends(get_db)
+) -> dict[str, Any]:
     """Classify a live HTTP request for bots, OWASP threats, and anomalies; create incident on critical risk."""
+    # The caller's "I have an API key" flag counts only on a correctly signed request.
+    signed = verify_signature(
+        get_settings().telemetry_signing_secret,
+        request.headers.get("X-Timestamp", ""),
+        await request.body(),
+        request.headers.get("X-Signature", ""),
+    )
     res = _record_telemetry_event(
         db,
         endpoint_id=payload.endpoint_id,
@@ -572,7 +582,7 @@ def ingest_and_analyze_telemetry(payload: TelemetryIngestRequest, db: Session = 
         unique_paths_per_min=payload.unique_paths_per_min,
         auth_fail_ratio=payload.auth_fail_ratio,
         avg_interval_ms=payload.avg_interval_ms,
-        has_authorized_api_key=payload.has_authorized_api_key,
+        has_authorized_api_key=signed and payload.has_authorized_api_key,
     )
     created_incident_id = None
     if res["threat"]["threat_score"] >= 80 or res["bot"]["bot_class"] == "malicious_bot":

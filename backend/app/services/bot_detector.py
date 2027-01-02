@@ -15,6 +15,8 @@ from typing import Any
 import numpy as np
 from sklearn.ensemble import IsolationForest
 
+from app.services.crawler_verify import claimed_crawler, verify_crawler
+
 _GOOD_BOT_UA = re.compile(
     r"(googlebot|bingbot|duckduckbot|slackbot|stripe-webhook|github-hookshot|prometheus|datadog|uptime|pulseops-ai-monitor|pingdom)",
     re.IGNORECASE,
@@ -65,13 +67,21 @@ class BotIntelligenceClassifier:
         avg_interval_ms: float = 1200.0,
         threat_score: float = 0.0,
         has_authorized_api_key: bool = False,
+        source_ip: str | None = None,
     ) -> dict[str, Any]:
         ua = (user_agent or "").strip()
         signals: list[str] = []
         risk = 0.0
 
+        # A Googlebot/Bingbot name is only a claim until DNS confirms the source IP.
+        crawler = claimed_crawler(ua)
+        impersonation = bool(crawler and not has_authorized_api_key and not (source_ip and verify_crawler(crawler, source_ip)))
+        if impersonation:
+            signals.append(f"unverified_{crawler}_claim")
+            risk += 40
+
         # 1. Legitimate verified automation check (never blindly block good bots!)
-        if (_GOOD_BOT_UA.search(ua) or has_authorized_api_key) and threat_score < 20 and auth_fail_ratio < 0.2 and requests_per_min < 240:
+        if not impersonation and (_GOOD_BOT_UA.search(ua) or has_authorized_api_key) and threat_score < 20 and auth_fail_ratio < 0.2 and requests_per_min < 240:
             signals.append("authorized_integration_or_known_crawler" if not has_authorized_api_key else "verified_api_key")
             return {
                 "bot_class": "legitimate_automation",

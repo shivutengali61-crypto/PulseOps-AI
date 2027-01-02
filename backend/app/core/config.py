@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     background_monitor_enabled: bool = True
     background_monitor_interval_seconds: int = 30
     seed_demo_data: bool = False
+    telemetry_signing_secret: str = ""
     data_retention_days: int = 30
 
     # Rate limiting (requests per window)

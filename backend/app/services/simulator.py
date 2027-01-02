@@ -422,6 +422,7 @@ def _record_telemetry_event(
         requests_per_min=requests_per_min,
     )
     bot = bot_classifier.classify(
+        source_ip=source_ip,
         user_agent=user_agent,
         path=path,
         requests_per_min=requests_per_min,

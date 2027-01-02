@@ -112,7 +112,9 @@ def test_threat_detector_identifies_owasp_attacks():
     assert clean["threat_score"] == 0.0
 
 
-def test_bot_classifier_distinguishes_good_vs_malicious_bots():
+def test_bot_classifier_distinguishes_good_vs_malicious_bots(monkeypatch):
+    # Googlebot is trusted only after DNS verification; stub the lookup here.
+    monkeypatch.setattr("app.services.bot_detector.verify_crawler", lambda name, ip: True)
     good = bot_classifier.classify(
         user_agent="Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
         path="/v1/products",
@@ -120,6 +122,7 @@ def test_bot_classifier_distinguishes_good_vs_malicious_bots():
         unique_paths_per_min=10,
         auth_fail_ratio=0.0,
         avg_interval_ms=1500.0,
+        source_ip="66.249.66.1",
     )
     assert good["bot_class"] == "legitimate_automation"
 

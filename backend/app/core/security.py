@@ -117,6 +117,22 @@ def encryption_key_source() -> str:
     return "env_key" if settings.data_encryption_key else "derived_dev_key"
 
 
+def sign_payload(secret: str, timestamp: str, body: bytes) -> str:
+    """HMAC-SHA256 over "<timestamp>.<body>"."""
+    return hmac.new(secret.encode("utf-8"), timestamp.encode("utf-8") + b"." + body, hashlib.sha256).hexdigest()
+
+
+def verify_signature(secret: str, timestamp: str, body: bytes, signature: str, max_age: int = 300) -> bool:
+    if not (secret and timestamp and signature):
+        return False
+    try:
+        if abs(time.time() - int(timestamp)) > max_age:
+            return False
+        return hmac.compare_digest(sign_payload(secret, timestamp, body).encode(), signature.encode())
+    except ValueError:
+        return False
+
+
 def compute_audit_hash(prev_hash: str, record_payload: dict[str, Any]) -> str:
     """Compute SHA-256 tamper-evident link for an audit log entry."""
     canonical = json.dumps(record_payload, sort_keys=True, separators=(",", ":"), default=str)

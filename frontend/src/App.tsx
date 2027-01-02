@@ -64,6 +64,8 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [mfaCode, setMfaCode] = useState('');
   const [mfaRequired, setMfaRequired] = useState(false);
+  const [isSignUp, setIsSignUp] = useState(false);
+  const [fullName, setFullName] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [streamEnabled, setStreamEnabled] = useState(true);
@@ -174,7 +176,9 @@ export default function App() {
     e.preventDefault();
     setAuthError(null);
     try {
-      const res = await api.login(email, password, mfaCode || undefined);
+      const res = isSignUp
+        ? await api.register(email, fullName, password)
+        : await api.login(email, password, mfaCode || undefined);
       setStoredToken(res.access_token);
       setUser(res.user);
       setMfaCode('');
@@ -383,7 +387,7 @@ export default function App() {
         <div className="fixed inset-0 z-50 bg-slate-950/45 flex items-center justify-center p-4">
           <div className="w-full max-w-sm bg-white rounded-xl border border-slate-200 shadow-xl p-5">
             <div className="flex items-center justify-between mb-3">
-              <h2 className="text-base font-semibold text-slate-900">Sign in to PulseOps AI</h2>
+              <h2 className="text-base font-semibold text-slate-900">{isSignUp ? 'Create your account' : 'Sign in to PulseOps AI'}</h2>
               <button onClick={() => setShowAuthModal(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
@@ -392,6 +396,17 @@ export default function App() {
               Privileged actions (endpoints, alert rules, mitigations, API keys) require JWT RBAC authentication.
             </p>
             <form onSubmit={handleLogin} className="space-y-3">
+              {isSignUp ? (
+                <input
+                  required
+                  minLength={2}
+                  aria-label="Full name"
+                  placeholder="Full name"
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md"
+                />
+              ) : null}
               <div>
                 <label className="block text-[11px] font-medium text-slate-600 mb-1">Email</label>
                 <input
@@ -408,6 +423,7 @@ export default function App() {
                   type="password"
                   required
                   value={password}
+                  minLength={isSignUp ? 8 : undefined}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md"
                 />
@@ -426,11 +442,18 @@ export default function App() {
               ) : null}
               {authError ? <div className="text-xs text-red-600">{authError}</div> : null}
               <button type="submit" className="w-full py-2 text-xs font-medium rounded-md bg-slate-900 text-white hover:bg-slate-800 cursor-pointer">
-                Authenticate
+                {isSignUp ? 'Sign up' : 'Authenticate'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setIsSignUp(!isSignUp); setAuthError(null); setMfaRequired(false); setMfaCode(''); }}
+                className="w-full text-xs text-sky-700 cursor-pointer"
+              >
+                {isSignUp ? 'Have an account? Sign in' : 'New here? Create a read-only account'}
               </button>
             </form>
             <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500">
-              Sign in with your account, register via <code className="font-mono-num">/api/v1/auth/register</code>, or enable <code className="font-mono-num">SEED_DEMO_DATA=true</code> with your own credentials in <code className="font-mono-num">.env</code>.
+              Sign in with your account, sign up for a viewer account, or enable <code className="font-mono-num">SEED_DEMO_DATA=true</code> with your own credentials in <code className="font-mono-num">.env</code>.
             </div>
           </div>
         </div>
