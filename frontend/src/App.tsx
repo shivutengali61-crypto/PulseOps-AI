@@ -60,8 +60,8 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('overview');
   const [user, setUser] = useState<User | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
-  const [email, setEmail] = useState('admin@pulseops.dev');
-  const [password, setPassword] = useState('PulseOps!Admin2026');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [mfaCode, setMfaCode] = useState('');
   const [mfaRequired, setMfaRequired] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -429,8 +429,8 @@ export default function App() {
                 Authenticate
               </button>
             </form>
-            <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 font-mono-num">
-              Demo Admin: admin@pulseops.dev / PulseOps!Admin2026
+            <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500">
+              Sign in with your account, register via <code className="font-mono-num">/api/v1/auth/register</code>, or enable <code className="font-mono-num">SEED_DEMO_DATA=true</code> with your own credentials in <code className="font-mono-num">.env</code>.
             </div>
           </div>
         </div>

@@ -28,10 +28,14 @@ _ATTACK_TOOL_UA = re.compile(r"(sqlmap|nikto|nmap|masscan|acunetix|burp|dirbuste
 
 
 class BotIntelligenceClassifier:
-    """Combines transparent heuristic signals with an IsolationForest anomaly score."""
+    """Combines transparent heuristic signals with an IsolationForest anomaly score.
+
+    Note: The IsolationForest is fitted on synthetic uniform baseline samples
+    representing normal human/API cadence rather than production traffic logs.
+    """
 
     def __init__(self) -> None:
-        # Train lightweight baseline manifold representing normal human/API cadence.
+        # Synthetic baseline manifold representing normal human/API cadence (not real traffic logs).
         # Features: [req_per_min, unique_paths_per_min, auth_fail_ratio, avg_interval_ms_inv, payload_risk]
         rng = np.random.default_rng(42)
         human_baseline = np.column_stack(

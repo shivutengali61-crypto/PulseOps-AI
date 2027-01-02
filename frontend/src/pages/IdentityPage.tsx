@@ -114,7 +114,7 @@ export function IdentityPage({ user, onUserUpdated, onRequireAuth }: Props) {
           <div className="text-sm font-medium text-slate-900 mb-1">Authentication Required</div>
           <p className="text-xs text-slate-500 mb-4">Sign in to configure TOTP MFA, inspect active device sessions, and mint/revoke API keys.</p>
           <button onClick={onRequireAuth} className="px-4 py-2 text-xs font-medium rounded-md bg-slate-900 text-white hover:bg-slate-800 cursor-pointer">
-            Sign in (Demo Admin)
+            Sign in
           </button>
         </div>
       ) : (

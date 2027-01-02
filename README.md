@@ -14,7 +14,7 @@ PulseOps AI combines real-time API availability monitoring, hybrid ML + behavior
 | Module | What It Implements |
 |---|---|
 | **Intelligent API Monitoring** | Async `httpx` health probes, TLS verification enforced, SSRF protection (blocks loopback/private/metadata IPs), bounded retries with exponential backoff, circuit breaker (`closed` → `open` → `half_open`), SLI/SLO uptime, P50/P95/P99 latency. |
-| **Bot Intelligence Classifier** | Hybrid heuristic + Scikit-learn `IsolationForest` classifier distinguishing `legitimate_human`, `legitimate_automation` (Googlebot, Prometheus, webhooks, verified API keys), `suspicious_bot`, and `malicious_bot` (credential stuffing, aggressive scraping, scanners). |
+| **Bot Intelligence Classifier** | Hybrid heuristic + Scikit-learn `IsolationForest` (**trained on synthetic uniform baseline samples, not real production traffic logs**) distinguishing `legitimate_human`, `legitimate_automation` (Googlebot, Prometheus, webhooks, verified API keys), `suspicious_bot`, and `malicious_bot`. |
 | **Cybersecurity Threat Engine** | Evidence-backed rule engine (`THR-SQLI-001` to `THR-DDOS-102`) with CWE & OWASP API Top 10 mappings, double-URL decoding, brute-force and surge detection, and multi-signal threat scoring. |
 | **Database Security & Audit Chain** | SQLAlchemy 2.0 parameterized ORM (PostgreSQL primary + SQLite WAL fallback), Fernet (`AES-128-CBC + HMAC-SHA256`) encryption at rest for API credentials, bcrypt password hashing, JWT + SHA-256-hashed API key RBAC (`viewer`/`analyst`/`admin`), DB anomaly scoring (mass export, privilege escalation, off-hours spikes), and a verifiable **SHA-256 tamper-evident audit hash chain**. |
 | **6-Agent AI Investigation** | Specialized pipeline: Threat Detection Agent → Bot Intelligence Agent → API Reliability Agent → Database Security Agent → Root Cause Synthesis Agent (optional Gemini REST API with `x-goog-api-key` header, nonce-delimited prompt-injection defense, secret redaction & Pydantic validation; deterministic evidence-backed fallback when unset) → Incident Response Policy Agent. |
@@ -28,6 +28,13 @@ PulseOps AI combines real-time API availability monitoring, hybrid ML + behavior
 
 ---
 
+## Model & Data Caveats
+
+- **Bot-detection ML model (`backend/app/services/bot_detector.py`):** The `IsolationForest` anomaly detector is fitted at startup on **180 synthetic uniform baseline samples** generated with `numpy.random.default_rng(42)` (not real-world production traffic logs). For production use, retrain it on labeled/historical traffic from your own services.
+- **Demo seeding:** `SEED_DEMO_DATA` is **`false` by default** and no default passwords are hardcoded in the repository. If you enable `SEED_DEMO_DATA=true` locally to populate sample endpoints, traffic, incidents, and alert channels, you must supply your own `DEMO_ADMIN_EMAIL` / `DEMO_ADMIN_PASSWORD` (and optional analyst) values in `.env`. Never reuse local demo credentials on a deployed copy.
+
+---
+
 ## Project Structure
 
 ```
@@ -36,18 +43,20 @@ PulseOps-AI/
 │   ├── main.py                         # FastAPI app, security headers, rate limiter, lifespan scheduler
 │   ├── app/
 │   │   ├── api/                        # routes.py, schemas.py, deps.py (JWT/API-key RBAC)
-│   │   ├── core/                       # config.py, security.py (bcrypt/JWT/Fernet/hash), cache.py (Redis/mem), logging.py
+│   │   ├── core/                       # config.py, security.py (bcrypt/JWT/Fernet/hash), cache.py (Redis/mem), logging.py, events.py
 │   │   ├── db/                         # database.py, models.py, repository.py (audit chain)
 │   │   ├── services/
 │   │   │   ├── monitoring_engine.py    # SSRF-guarded probes, retries, circuit breaker, percentiles
 │   │   │   ├── threat_detector.py      # OWASP API security rules & evidence scoring
-│   │   │   ├── bot_detector.py         # Hybrid ML (IsolationForest) + behavioral classifier
+│   │   │   ├── bot_detector.py         # Hybrid ML (synthetic baseline IsolationForest) + behavioral classifier
 │   │   │   ├── db_security_monitor.py  # DB anomaly detection & security posture
 │   │   │   ├── predictive_engine.py    # Latency drift slope & z-score forecasting
 │   │   │   ├── incident_manager.py     # Deduplication, lifecycle, MTTD/MTTR KPIs
+│   │   │   ├── alerting_engine.py      # Slack/Discord/Webhook/Email alerts, dedup & escalation
+│   │   │   ├── reporting_service.py    # Uptime heatmaps, SLA/SLO reports, CSV/HTML exports
 │   │   │   ├── agentic_orchestrator.py # 6-agent investigation pipeline + Gemini defense
 │   │   │   ├── policy_engine.py        # Human-in-the-loop approval & rollback gate
-│   │   │   └── simulator.py            # Demo seeding & live attack/bot scenarios
+│   │   │   └── simulator.py            # Opt-in demo seeding & live attack/bot scenarios
 │   │   └── workers/scheduler.py        # Fault-isolated background monitoring loop
 │   └── tests/                          # Pytest unit & end-to-end integration tests
 ├── frontend/                           # React 19 + TypeScript + Tailwind CSS v4 + Recharts
@@ -68,6 +77,7 @@ PulseOps-AI/
 ### 1. Backend (FastAPI + SQLite WAL + in-memory cache fallback)
 
 ```bash
+cp .env.example .env
 python3 -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -86,14 +96,17 @@ npm run dev
 
 Dashboard: `http://localhost:5173`
 
-Demo RBAC accounts (seeded automatically when `SEED_DEMO_DATA=true`):
-- **Admin:** `admin@pulseops.dev` / `PulseOps!Admin2026`
-- **SOC Analyst:** `analyst@pulseops.dev` / `PulseOps!Analyst2026`
+### 3. Authentication & Optional Local Sample Data
 
-### 3. Full Production Stack (Docker Compose)
+By default, no accounts or sample telemetry are seeded (`SEED_DEMO_DATA=false`). Either:
+- Register an account via `POST /api/v1/auth/register`, **or**
+- For local exploration only, set `SEED_DEMO_DATA=true` along with strong unique `DEMO_ADMIN_EMAIL` and `DEMO_ADMIN_PASSWORD` values in `.env`. Never use those credentials on a deployed instance.
+
+### 4. Full Production Stack (Docker Compose)
 
 ```bash
 cp .env.example .env
+# Set strong JWT_SECRET_KEY, DATA_ENCRYPTION_KEY, and POSTGRES_PASSWORD in .env
 docker compose up --build
 ```
 
@@ -104,7 +117,7 @@ Runs **PostgreSQL 16**, **Redis 7**, **FastAPI Backend** (`:8000`), and **React/
 ## Running Tests & Build Checks
 
 ```bash
-# Backend unit & integration tests
+# Backend unit & integration tests (uses ephemeral generated test credentials)
 pytest -v
 
 # Frontend TypeScript check & production build
@@ -121,5 +134,5 @@ See [docs/SECURITY.md](docs/SECURITY.md) for threat model details, SSRF controls
 
 ### Development Approach
 
-Built through manual coding with AI assistance, focusing on understanding core concepts, designing scalable architecture, writing maintainable code, and validating functionality through automated testing.
+Built with an AI coding agent; I am actively reviewing, testing, and studying each module to understand the underlying architecture, HTTP/observability fundamentals, and security trade-offs.
 

@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     default_monitor_timeout_seconds: float = 8.0
     background_monitor_enabled: bool = True
     background_monitor_interval_seconds: int = 30
-    seed_demo_data: bool = True
+    seed_demo_data: bool = False
     data_retention_days: int = 30
 
     # Rate limiting (requests per window)
@@ -54,11 +54,11 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-2.0-flash"
     gemini_timeout_seconds: float = 15.0
 
-    # Demo credentials (seeded only when seed_demo_data=True on fresh DB)
-    demo_admin_email: str = "admin@pulseops.dev"
-    demo_admin_password: str = "PulseOps!Admin2026"
-    demo_analyst_email: str = "analyst@pulseops.dev"
-    demo_analyst_password: str = "PulseOps!Analyst2026"
+    # Optional local-dev demo credentials (never defaulted; only used when SEED_DEMO_DATA=true)
+    demo_admin_email: str = ""
+    demo_admin_password: str = ""
+    demo_analyst_email: str = ""
+    demo_analyst_password: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:

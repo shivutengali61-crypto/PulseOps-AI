@@ -157,24 +157,29 @@ def seed_initial_data(db: Session) -> dict[str, Any]:
     created_summary: dict[str, int] = {}
 
     if count_rows(db, User) == 0:
-        db.add_all(
-            [
+        demo_users: list[User] = []
+        if settings.demo_admin_email and settings.demo_admin_password:
+            demo_users.append(
                 User(
-                    email=settings.demo_admin_email,
-                    full_name="Shivakumar Tengali (Admin)",
+                    email=settings.demo_admin_email.strip().lower(),
+                    full_name="Local Admin",
                     role="admin",
                     password_hash=hash_password(settings.demo_admin_password),
-                ),
+                )
+            )
+        if settings.demo_analyst_email and settings.demo_analyst_password:
+            demo_users.append(
                 User(
-                    email=settings.demo_analyst_email,
-                    full_name="Priya Nair (SOC Analyst)",
+                    email=settings.demo_analyst_email.strip().lower(),
+                    full_name="Local SOC Analyst",
                     role="analyst",
                     password_hash=hash_password(settings.demo_analyst_password),
-                ),
-            ]
-        )
-        db.commit()
-        created_summary["users"] = 2
+                )
+            )
+        if demo_users:
+            db.add_all(demo_users)
+            db.commit()
+            created_summary["users"] = len(demo_users)
 
     seed_alerting_defaults(db)
 

@@ -149,7 +149,7 @@ def test_db_security_anomaly_scoring():
 
 
 # --- End-to-End FastAPI Integration Flows ---
-def test_auth_rbac_endpoints_agents_and_policy_flow(client):
+def test_auth_rbac_endpoints_agents_and_policy_flow(client, admin_creds):
     # Health
     h = client.get("/api/v1/health")
     assert h.status_code == 200
@@ -160,8 +160,8 @@ def test_auth_rbac_endpoints_agents_and_policy_flow(client):
     # Protected route blocks unauthenticated requests
     assert client.post("/api/v1/endpoints", json={"name": "NoAuth", "url": "https://example.com"}).status_code == 401
 
-    # Login as seeded admin
-    login = client.post("/api/v1/auth/login", json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026"})
+    # Login as ephemeral seeded test admin
+    login = client.post("/api/v1/auth/login", json=admin_creds)
     assert login.status_code == 200
     token = login.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -217,11 +217,11 @@ def test_auth_rbac_endpoints_agents_and_policy_flow(client):
     assert verify["valid"] is True
 
 
-def test_totp_mfa_and_session_revocation(client):
+def test_totp_mfa_and_session_revocation(client, admin_creds):
     from app.core.security import compute_totp_code
 
-    # Login first as seeded admin
-    login = client.post("/api/v1/auth/login", json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026"})
+    # Login first as ephemeral test admin
+    login = client.post("/api/v1/auth/login", json=admin_creds)
     assert login.status_code == 200
     token = login.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -242,21 +242,21 @@ def test_totp_mfa_and_session_revocation(client):
     assert len(backup_codes) == 6
 
     # Login without MFA code must be rejected with MFA_REQUIRED
-    no_mfa = client.post("/api/v1/auth/login", json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026"})
+    no_mfa = client.post("/api/v1/auth/login", json=admin_creds)
     assert no_mfa.status_code == 403
     assert "MFA_REQUIRED" in no_mfa.json()["detail"]
 
     # Login with one-time backup recovery code succeeds and consumes it
     ok_backup = client.post(
         "/api/v1/auth/login",
-        json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026", "mfa_code": backup_codes[0]},
+        json={**admin_creds, "mfa_code": backup_codes[0]},
     )
     assert ok_backup.status_code == 200
     backup_token = ok_backup.json()["access_token"]
 
     reuse_backup = client.post(
         "/api/v1/auth/login",
-        json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026", "mfa_code": backup_codes[0]},
+        json={**admin_creds, "mfa_code": backup_codes[0]},
     )
     assert reuse_backup.status_code == 401
 
@@ -273,7 +273,7 @@ def test_totp_mfa_and_session_revocation(client):
 
 
 @pytest.mark.asyncio
-async def test_alerting_dedup_ssrf_and_sse_bus(client):
+async def test_alerting_dedup_ssrf_and_sse_bus(client, admin_creds):
     import asyncio
     from app.core.events import EventBus, format_sse
     from app.services.alerting_engine import dispatch_alert
@@ -289,7 +289,7 @@ async def test_alerting_dedup_ssrf_and_sse_bus(client):
     bus.unsubscribe(sub)
 
     # Admin auth for creating alert channel
-    token = client.post("/api/v1/auth/login", json={"email": "admin@pulseops.dev", "password": "PulseOps!Admin2026"}).json()["access_token"]
+    token = client.post("/api/v1/auth/login", json=admin_creds).json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
     # SSRF rejected on alert webhooks
@@ -349,4 +349,15 @@ def test_reliability_reports_and_exports(client):
     html_resp = client.get("/api/v1/reports/reliability/export.html?days=30")
     assert html_resp.status_code == 200
     assert "PulseOps AI — Executive Reliability" in html_resp.text
+
+
+def test_demo_seeding_disabled_by_default(monkeypatch):
+    from app.core.config import Settings
+
+    for key in ("SEED_DEMO_DATA", "DEMO_ADMIN_PASSWORD", "DEMO_ANALYST_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
+    defaults = Settings(_env_file=None)
+    assert defaults.seed_demo_data is False
+    assert defaults.demo_admin_password == ""
+    assert defaults.demo_analyst_password == ""
 
